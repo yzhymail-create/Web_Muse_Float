@@ -21,7 +21,12 @@ object WebViewPolicy {
         (uri.port == -1 || uri.port == 443) &&
         uri.userInfo == null
 
-    fun configure(activity: Activity, webView: WebView, requestMicPermission: () -> Unit) {
+    fun configure(
+        activity: Activity,
+        webView: WebView,
+        requestMicPermission: () -> Unit,
+        onRendererGone: (WebView) -> Boolean
+    ) {
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
         webView.settings.allowFileAccess = false
@@ -39,7 +44,11 @@ object WebViewPolicy {
                 }
                 return true
             }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean =
+                onRendererGone(view)
         }
+
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 val origin = runCatching { Uri.parse(request.origin.toString()) }.getOrNull()
