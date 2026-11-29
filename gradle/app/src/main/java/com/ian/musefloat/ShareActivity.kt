@@ -14,8 +14,8 @@ import android.widget.Toast
  * 为什么要有它：微信文章的分享菜单里能选 DeepSeek，是因为 DeepSeek 的 App
  * 在清单里声明了“我能接收分享”（ACTION_SEND）。Muse Float 没声明，所以不出现。
  * 这个 Activity 就是那份声明的落点：系统把分享的文字交给它，它把链接校验出来，
- * 存进 PendingShareStore（进程被杀也不丢），复制一份到剪贴板兜底，
- * 再打开主界面让 MainActivity 把链接填进聊天输入框。
+ * 存进 ShareQueue 待发送队列（进程被杀也不丢），复制一份到剪贴板兜底，
+ * 再打开主界面让 MainActivity 把链接逐条填进聊天输入框自动发送。
  *
  * 它自己不显示任何界面，干完立刻 finish，用户只会看到主界面打开。
  */
@@ -40,8 +40,16 @@ class ShareActivity : Activity() {
             return
         }
 
-        // 存进待处理队列：MainActivity 加载完页面后来取，进程被杀也不丢
-        PendingShareStore(this).put(url)
+        // 存进待发送队列：MainActivity 加载完页面后逐条自动发送，进程被杀也不丢。
+        // 先把旧版单条遗留链接迁进队列（只迁一次），再加新链接。
+        ShareQueue.migrateLegacyIfNeeded(this)
+        when (ShareQueue(this).add(url)) {
+            ShareQueue.AddResult.ADDED -> {}
+            ShareQueue.AddResult.DUPLICATE ->
+                Toast.makeText(this, "这条已经在待发送队列里了", Toast.LENGTH_SHORT).show()
+            ShareQueue.AddResult.FULL ->
+                Toast.makeText(this, "待发送队列满了，先等前面的发完", Toast.LENGTH_LONG).show()
+        }
 
         // 兜底：先复制到剪贴板，万一自动填输入框失败，用户长按粘贴即可
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

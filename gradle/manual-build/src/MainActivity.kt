@@ -54,9 +54,19 @@ class MainActivity : Activity() {
     private lateinit var btnReload: Button
     private lateinit var tvStatus: TextView
 
-    // 从分享进来的待填链接（ShareActivity 带过来的）。页面加载完后填进聊天输入框。
-    private var pendingSharedUrl: String? = null
-    private var lastSharedUrl: String? = null  // 发送后验证用（查聊天记录里有没有这条）
+    // 分享待发送队列（ShareActivity 入队，进程被杀也不丢）
+    private lateinit var shareQueue: ShareQueue
+    // 正在处理的那一条（填入/发送/验证期间不为 null，防重入）
+    private var currentShareItem: ShareItem? = null
+    // 每次开始处理一条新分享就递增的尝试令牌：投递延迟回调（填入重试/点击发送/
+    // 发送验证）时捕获当前值，回调执行时比对，不一致说明已是上一条（或页面已重建）
+    // 的残留回调，直接放弃，防旧回调串台到新条目上误判/重发（双审残余问题）
+    private var shareAttemptToken = 0
+    // 本次会话已试过且失败的条目 id：不再自动重试，防死循环（下次打开 App 可再试）
+    private val triedFailedIds = mutableSetOf<String>()
+    // 队列暂停标志：验证判“没发出（还在输入框）”时置位，把输入框留给用户手动点发送，
+    // 防止下一条填入把没发出的文字覆盖掉。下次页面加载完成时解除。
+    private var shareQueuePaused = false
     private var fillAttempts = 0
     // 诊断记录：每一步结果写进状态栏，用户试一次就能看出卡在哪（不再瞎猜 DOM）
     private var diagFill = "未填"
@@ -91,11 +101,21 @@ class MainActivity : Activity() {
         setupWebView()
         webView.loadUrl(MUSE_URL)
 
-        // 有从分享进来的待填链接就先取出来，等页面加载完再填
-        checkPendingShare()
+        // 分享队列：先迁旧版遗留链接，再把上次卡在“发送中”的退回待发送。
+        // 这里不直接开始填入——页面还没加载好，填入重试会白烧；
+        // 等 onPageFinished 触发 processShareQueue（与旧版行为一致）。
+        shareQueue = ShareQueue(this)
+        ShareQueue.migrateLegacyIfNeeded(this)
+        shareQueue.resetSendingToPending()
 
         btnFloat.setOnClickListener { onFloatButtonClick() }
-        btnReload.setOnClickListener { webView.reload() }
+        btnReload.setOnClickListener {
+            // 手动刷新 = “再试一次”的明确信号：清掉本次会话的失败记录，
+            // 让失败条目在页面重载后自动重试（修 Gemini 审查问题 2：
+            // 之前失败条目只能杀进程重启才能重试）
+            triedFailedIds.clear()
+            webView.reload()
+        }
 
         // 首次打开先要麦克风权限（语音通话必须）
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -116,18 +136,37 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        checkPendingShare()
-        // 页面多半已经加载好了，直接尝试填；没加载好时 onPageFinished 会再触发
-        if (pendingSharedUrl != null) tryFillSharedUrl()
+        // 不在这里解除 not-sent 造成的队列暂停（冷读审查 🟡3）：上一条没发出的
+        // 文字可能还留在输入框等用户手动点发送，新分享进来若解暂停并填入新链接，
+        // 会把没发出的文字顶掉。暂停只在 onPageFinished 解（页面重载后输入框已重置）。
+        // 页面多半已经加载好了，直接开始处理队列；暂停中 processShareQueue 会自行返回，
+        // 没加载好时 onPageFinished 会再触发
+        processShareQueue()
     }
 
-    /** 从分享队列取一条待填链接（ShareActivity 存的，进程被杀也不丢）。 */
-    private fun checkPendingShare() {
-        if (pendingSharedUrl != null) return
-        val url = PendingShareStore(this).take() ?: return
-        pendingSharedUrl = url
-        lastSharedUrl = url
+    /**
+     * 从分享队列取下一条开始处理（ShareActivity 入队的，进程被杀也不丢）。
+     * 正在处理一条时直接返回防重入；取到就标记为发送中并开始填入。
+     * 本次会话失败过的条目跳过，防死循环；验证通过才出队（见 verifySentOnce）。
+     */
+    private fun processShareQueue() {
+        if (currentShareItem != null) return
+        if (shareQueuePaused) return
+        if (!::shareQueue.isInitialized) return
+        val item = shareQueue.peek(triedFailedIds) ?: return
+        currentShareItem = item
         fillAttempts = 0
+        shareQueue.markSending(item.id)
+        tryFillSharedUrl(++shareAttemptToken)
+    }
+
+    /** 当前条目处理失败收尾：标记失败保留待重试，本次会话不再自动试，接着处理下一条。 */
+    private fun failCurrentShareItem() {
+        val item = currentShareItem ?: return
+        shareQueue.markFailed(item.id)
+        triedFailedIds.add(item.id)
+        currentShareItem = null
+        processShareQueue()
     }
 
     /**
@@ -139,8 +178,9 @@ class MainActivity : Activity() {
      * 页面是异步渲染的，找不到输入框就隔 1.5 秒重试，最多 6 次；
      * 实在填不上，链接已在剪贴板里（ShareActivity 复制的），长按粘贴即可。
      */
-    private fun tryFillSharedUrl() {
-        val url = pendingSharedUrl ?: return
+    private fun tryFillSharedUrl(token: Int) {
+        if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        val url = currentShareItem?.url ?: return
         if (!::webView.isInitialized) return
         val message = "读一下这篇：\n$url"
         val js = """
@@ -198,6 +238,7 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         webView.evaluateJavascript(js) { result ->
+            if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
             // 返回格式："ta-ok|基线正文次数|基线HTML次数"（带引号）
             val raw = result?.trim('"') ?: ""
             val parts = raw.split("|")
@@ -210,29 +251,29 @@ class MainActivity : Activity() {
                 "ta-ok", "ce-ok" -> {
                     diagFill = if (status == "ta-ok") "填入成功(textarea)" else "填入成功(富文本)"
                     updateDiag()
-                    pendingSharedUrl = null
-                    // 确认填上了才启动自动发送（等待/重试逻辑在 JS 里轮询）
-                    webView.postDelayed({ clickSendButton() }, 300)
+                    // 确认填上了才启动自动发送（等待/重试逻辑在 JS 里轮询）；
+                    // currentShareItem 先不清，验证通过才出队
+                    webView.postDelayed({ clickSendButton(token) }, 300)
                 }
                 "ta-fail", "ce-fail" -> {
                     // 找到输入框但没填进去：多半是编辑器没认，多试几次
                     diagFill = "找到输入框但没填进"
                     updateDiag()
                     if (++fillAttempts < 6) {
-                        webView.postDelayed({ tryFillSharedUrl() }, 1500)
+                        webView.postDelayed({ tryFillSharedUrl(token) }, 1500)
                     } else {
-                        pendingSharedUrl = null
                         Toast.makeText(this, "没填上，链接已复制，长按输入框粘贴", Toast.LENGTH_LONG).show()
+                        failCurrentShareItem()
                     }
                 }
                 else -> {
                     diagFill = "没找到输入框"
                     updateDiag()
                     if (++fillAttempts < 6) {
-                        webView.postDelayed({ tryFillSharedUrl() }, 1500)
+                        webView.postDelayed({ tryFillSharedUrl(token) }, 1500)
                     } else {
-                        pendingSharedUrl = null
                         Toast.makeText(this, "没找到输入框，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                        failCurrentShareItem()
                     }
                 }
             }
@@ -255,7 +296,9 @@ class MainActivity : Activity() {
      * → 完整指针事件序列点击；3 秒内找不到就模拟回车发送兜底。
      * 发送后等 4 秒查输入框是否已清空，清空了才报“已发送”，没清就提示手动点。
      */
-    private fun clickSendButton() {
+    private fun clickSendButton(token: Int) {
+        if (currentShareItem == null) return // 已不在处理任何条目（页面重建等），别乱点
+        if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val js = """
             (function() {
               var maxAttempts = 15;
@@ -348,8 +391,9 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         webView.evaluateJavascript(js) { _ ->
+            if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
             // JS 内部轮询约 3 秒；等 6 秒后验证（给网络和渲染留时间）
-            webView.postDelayed({ verifySent() }, 6000)
+            webView.postDelayed({ verifySent(token) }, 6000)
         }
     }
 
@@ -361,13 +405,14 @@ class MainActivity : Activity() {
      * 2）页面里链接特征串/完整链接的出现次数比发送前基线增加了
      *    （防“以前发过同一条”误判，也防链接被折叠成卡片时查不到原文）。
      */
-    private fun verifySent() {
-        verifySentOnce(allowRetry = true)
+    private fun verifySent(token: Int) {
+        verifySentOnce(token, allowRetry = true)
     }
 
     /** 验证一次；判“没发出（记录里没有）”时隔 3 秒再验一次，防网络慢/渲染慢误判。 */
-    private fun verifySentOnce(allowRetry: Boolean) {
-        val url = lastSharedUrl ?: return
+    private fun verifySentOnce(token: Int, allowRetry: Boolean) {
+        if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        val url = currentShareItem?.url ?: return
         val js = """
             (function() {
               var url = ${org.json.JSONObject.quote(url)};
@@ -402,25 +447,41 @@ class MainActivity : Activity() {
             })()
         """.trimIndent()
         webView.evaluateJavascript(js) { result ->
+            if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
             when (result) {
                 "\"sent\"" -> {
                     diagSend = "已发送(记录里有)"
                     updateDiag()
                     Toast.makeText(this, "已发送给 Muse", Toast.LENGTH_SHORT).show()
+                    // 验证通过才出队，然后接着发下一条
+                    currentShareItem?.let { shareQueue.markSent(it.id) }
+                    currentShareItem = null
+                    processShareQueue()
                 }
                 "\"not-sent\"" -> {
                     diagSend = "没发出(还在输入框)"
                     updateDiag()
                     Toast.makeText(this, "已填好，点发送即可", Toast.LENGTH_SHORT).show()
+                    // 修 Gemini 审查问题 3：只标失败并暂停队列，不立刻处理下一条——
+                    // 下一条填入会把用户正准备手动发送的文字覆盖掉。
+                    // 队列在下次 onPageFinished（页面重载/跳转）时恢复；
+                    // 本条已标 FAILED 并记入 triedFailedIds，本次会话不再自动重试。
+                    currentShareItem?.let {
+                        shareQueue.markFailed(it.id)
+                        triedFailedIds.add(it.id)
+                    }
+                    currentShareItem = null
+                    shareQueuePaused = true
                 }
                 else -> {
                     if (allowRetry) {
                         // 可能只是还没渲染出来，3 秒后再验一次再下结论
-                        webView.postDelayed({ verifySentOnce(allowRetry = false) }, 3000)
+                        webView.postDelayed({ verifySentOnce(token, allowRetry = false) }, 3000)
                     } else {
                         diagSend = "没发出(记录里没有)"
                         updateDiag()
                         Toast.makeText(this, "没发出去，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                        failCurrentShareItem()
                     }
                 }
             }
@@ -443,6 +504,10 @@ class MainActivity : Activity() {
                         pendingPermissionRequest = null
                     }
                 } else {
+                    // 被拒也要回复网页的权限请求：不 deny 的话网页 getUserMedia
+                    // 会一直挂着等超时（冷读审查 🟡1）
+                    pendingPermissionRequest?.deny()
+                    pendingPermissionRequest = null
                     Toast.makeText(this, "没有麦克风权限，语音通话用不了", Toast.LENGTH_LONG).show()
                 }
             }
@@ -471,12 +536,11 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                // 页面加载完：有待填的分享链接就填（React 渲染可能稍晚，函数内会重试）
-                checkPendingShare()
-                if (pendingSharedUrl != null) {
-                    fillAttempts = 0
-                    tryFillSharedUrl()
-                }
+                // 页面（重新）加载完成：解除 not-sent 造成的队列暂停
+                // （输入框内容状态已随页面刷新而改变，不再怕覆盖）
+                shareQueuePaused = false
+                // 页面加载完：队列里有待发的就开始处理（React 渲染可能稍晚，填入函数内会重试）
+                processShareQueue()
             }
 
             override fun onRenderProcessGone(
@@ -485,8 +549,18 @@ class MainActivity : Activity() {
             ): Boolean {
                 // WebView 渲染进程崩溃/被系统回收：不处理的话系统会杀掉整个 App。
                 // 销毁旧 WebView、换一个新的重载 muse.ai；Cookie 还在，登录态不丢，
-                // 待填链接在 PendingShareStore 里，也不受影响。
+                // 待发链接在 ShareQueue 队列里，也不受影响。
                 if (view != null && view == webView) {
+                    // 修 Gemini 审查问题 1：重建前先重置分享队列的“正在处理”状态。
+                    // 若 currentShareItem 不清，processShareQueue 会被防重入拦住，
+                    // 队列永久卡死；卡在 SENDING 的条目也要退回待发送才能重试。
+                    currentShareItem = null
+                    if (::shareQueue.isInitialized) shareQueue.resetSendingToPending()
+                    // 递增尝试令牌：旧 WebView 上已投递的延迟回调（填入重试/点击发送/
+                    // 发送验证）仍会在主线程触发，靠令牌比对在回调入口直接放弃，
+                    // 不会串台到重建后开始处理的新条目上（双审残余问题）。
+                    // （removeCallbacksAndMessages 是 Handler 的方法、View 上没有，
+                    //  曾误加一行导致编译失败，冷读审查 🔴1 已删）
                     val parent = view.parent as? ViewGroup
                     val params = view.layoutParams
                     parent?.removeView(view)
@@ -526,8 +600,17 @@ class MainActivity : Activity() {
                 // 注意：WebView 默认是全部拒绝，不重写这个方法，网页永远拿不到麦克风。
                 // 安全加固（ChatGPT 审查建议）：只允许 muse.ai 域名的页面申请麦克风，
                 // 聊天里点开的其他网站一律拒绝，防第三方页面偷偷开麦。
-                val host = request.origin?.host ?: ""
-                if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+                // 来源校验（合并 2.0 WebViewPolicy.isMuseOrigin 的完整判断）：
+                // 必须 https、host 在 muse.ai 及其子域名内、端口默认、且不带 userInfo，
+                // 防钓鱼域名/仿冒来源骗麦克风。导航不拦（登录跳转要放行），只拦麦克风。
+                val origin = request.origin
+                val host = origin?.host?.lowercase() ?: ""
+                val isMuseOrigin = origin != null &&
+                    origin.scheme.equals("https", true) &&
+                    (host == "muse.ai" || host.endsWith(".muse.ai")) &&
+                    (origin.port == -1 || origin.port == 443) &&
+                    origin.userInfo == null
+                if (!isMuseOrigin) {
                     request.deny()
                     return
                 }
@@ -599,7 +682,17 @@ class MainActivity : Activity() {
             }
             // 不 return：继续启动服务，电池优化可以稍后手动补开
         }
-        // 3. 启动前台服务 + 悬浮窗
+        // 3. 麦克风权限：服务要用 microphone 类型前台服务，API 34 没授麦克风
+        //    调 startForeground 会抛 SecurityException，还可能撞 startForegroundService
+        //    的 5 秒契约被判 ANR（冷读审查 🟡2）。没授先走权限申请，授了再点一次。
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(this, "先给麦克风权限，才能开悬浮窗保活", Toast.LENGTH_LONG).show()
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            return
+        }
+        // 4. 启动前台服务 + 悬浮窗
         startForegroundService(Intent(this, FloatService::class.java))
         setFloatEnabledPref(true)
         updateStatus()

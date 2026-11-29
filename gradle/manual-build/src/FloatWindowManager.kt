@@ -50,9 +50,13 @@ class FloatWindowManager(private val context: Context) {
     private var downParamsY = 0
     private var dragging = false
 
-    /** 显示悬浮窗（默认收起状态） */
-    fun show() {
-        if (isShowing) return
+    /**
+     * 显示悬浮窗（默认收起状态）。
+     * 返回 false = 没挂上（如悬浮窗权限被撤销时 addView 抛 BadTokenException），
+     * 调用方（FloatService）应走 startFailed 提示路径，不要让服务崩掉（冷读审查 🟡4）。
+     */
+    fun show(): Boolean {
+        if (isShowing) return true
         rootView = inflater.inflate(R.layout.float_window, null)
         collapsedView = rootView?.findViewById(R.id.float_collapsed)
         expandedView = rootView?.findViewById(R.id.float_expanded)
@@ -132,8 +136,19 @@ class FloatWindowManager(private val context: Context) {
                 y = metrics.heightPixels / 3
             }
         }
-        windowManager.addView(rootView, params)
+        try {
+            windowManager.addView(rootView, params)
+        } catch (_: Exception) {
+            // 悬浮窗权限被撤销等情况下 addView 会抛 BadTokenException：
+            // 清掉残留、报失败，让 FloatService 走 startFailed 提示路径，不要崩服务
+            isShowing = false
+            rootView = null
+            collapsedView = null
+            expandedView = null
+            return false
+        }
         isShowing = true
+        return true
     }
 
     /** 撤掉悬浮窗 */

@@ -8,7 +8,8 @@ import android.util.Patterns
  * 从 Android 分享文本中提取一个 HTTP(S) 链接（v1.5 借鉴 ChatGPT 参考实现后加固）。
  *
  * 不信任 ACTION_SEND 的输入：微信、浏览器或其他应用都可以传入任意文本。
- * 只接受明确的 http/https URL，拒绝带 userinfo（账号信息，钓鱼常用手法）、
+ * 只接受明确的 https URL（与清单 usesCleartextTraffic=false 一致，http 明文一律拒），
+ * 拒绝带 userinfo（账号信息，钓鱼常用手法）、
  * 空 host 和超长文本/链接。先找 EXTRA_TEXT，找不到再找 EXTRA_SUBJECT
  * （微信分享有时把链接放在标题里）。
  */
@@ -40,7 +41,7 @@ object ShareLinkParser {
 
             val uri = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
             val scheme = uri.scheme?.lowercase() ?: continue
-            if (scheme != "https" && scheme != "http") continue
+            if (scheme != "https") continue
             if (uri.host.isNullOrBlank()) continue
             if (uri.userInfo != null) continue
 

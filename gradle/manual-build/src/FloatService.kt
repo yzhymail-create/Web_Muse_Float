@@ -85,9 +85,15 @@ class FloatService : Service() {
             return
         }
 
-        // 3. 挂悬浮窗
+        // 3. 挂悬浮窗。没挂上（权限被撤等）走已有的 startFailed 提示路径，不要崩（冷读审查 🟡4）
         floatWindow = FloatWindowManager(this)
-        floatWindow.show()
+        if (!floatWindow.show()) {
+            startFailed = true
+            isRunning = false
+            notifyStartFailed()
+            stopSelf()
+            return
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
