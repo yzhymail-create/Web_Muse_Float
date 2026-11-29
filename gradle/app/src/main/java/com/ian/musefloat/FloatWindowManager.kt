@@ -67,14 +67,6 @@ class FloatWindowManager(private val context: Context) {
             }
             context.startActivity(intent)
         }
-        expandedView?.findViewById<Button>(R.id.btn_pip_float)?.setOnClickListener {
-            // 小窗通话：回到主界面并让它进画中画，网页通话界面缩成小窗浮着不消失
-            val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                putExtra(MainActivity.EXTRA_ENTER_PIP, true)
-            }
-            context.startActivity(intent)
-        }
         expandedView?.findViewById<Button>(R.id.btn_collapse)?.setOnClickListener { collapse() }
         expandedView?.findViewById<Button>(R.id.btn_close)?.setOnClickListener {
             context.stopService(Intent(context, FloatService::class.java))
@@ -145,11 +137,6 @@ class FloatWindowManager(private val context: Context) {
     }
 
     /** 撤掉悬浮窗 */
-    /** 小窗模式时把悬浮窗藏起来（窗口不撤，回来再显示）。 */
-    fun setBallVisible(visible: Boolean) {
-        rootView?.visibility = if (visible) View.VISIBLE else View.GONE
-    }
-
     fun hide() {
         rootView?.let {
             try {
