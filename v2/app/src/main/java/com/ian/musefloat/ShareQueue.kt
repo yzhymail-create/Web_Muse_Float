@@ -47,7 +47,7 @@ class ShareQueue(context: Context) {
     companion object {
         private const val KEY = "items"
         fun extractUrl(text: String): String? {
-            val candidate = Regex("""https?://[^\\s<>"']+""", RegexOption.IGNORE_CASE)
+            val candidate = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
                 .find(text.take(16_384))?.value?.trimEnd('.', ',', ';', ')', ']', '}') ?: return null
             if (candidate.length > 8192) return null
             return runCatching {
