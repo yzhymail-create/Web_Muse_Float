@@ -57,6 +57,7 @@ class MainActivity : Activity() {
         queueText = TextView(this).apply { setTextColor(Color.DKGRAY); setPadding(12, 6, 12, 6); textSize = 12f }
         root.addView(controls)
         root.addView(queueText)
+        root.addView(button("完成当前条") { completeNext() })
         root.addView(button("清空待发送") { queue.clear(); refreshQueue() })
         webView = WebView(this)
         root.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -107,9 +108,18 @@ class MainActivity : Activity() {
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Muse shared link", item.url))
+        Toast.makeText(this, "已复制。粘贴并发送成功后，再点击“完成当前条”。", Toast.LENGTH_LONG).show()
+    }
+
+    private fun completeNext() {
+        val item = queue.first()
+        if (item == null) {
+            Toast.makeText(this, "队列为空", Toast.LENGTH_SHORT).show()
+            return
+        }
         queue.remove(item.id)
         refreshQueue()
-        Toast.makeText(this, "链接已复制。请切换到 Muse，粘贴并手动发送。", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "已从队列移除", Toast.LENGTH_SHORT).show()
     }
 
     private fun enableOverlay() {
