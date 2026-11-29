@@ -3,14 +3,25 @@ package com.ian.musefloat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Rational
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -47,12 +58,33 @@ class MainActivity : Activity() {
         const val MUSE_URL = "https://muse.ai"
         private const val REQ_MIC = 1
         private const val REQ_NOTIFICATION = 2
+
+        /** 悬浮窗“小窗”按钮带过来的标记：进小窗通话模式 */
+        const val EXTRA_ENTER_PIP = "enter_pip"
+        private const val ACTION_PIP_MUTE = "com.ian.musefloat.PIP_MUTE"
+        private const val ACTION_PIP_HANGUP = "com.ian.musefloat.PIP_HANGUP"
     }
 
     private lateinit var webView: WebView
     private lateinit var btnFloat: Button
     private lateinit var btnReload: Button
+    private lateinit var btnPip: Button
+    private lateinit var topBar: View
     private lateinit var tvStatus: TextView
+
+    /** 用户点过“小窗通话”：之后切走 App 自动进小窗，通话界面不消失 */
+    private var pipArmed = false
+    private var inPip = false
+
+    /** 小窗模式下系统给的两个按钮（静音/挂断）点了以后走这里，去点网页里的对应按钮。 */
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_MUTE -> clickWebCallButton(mute = true)
+                ACTION_PIP_HANGUP -> clickWebCallButton(mute = false)
+            }
+        }
+    }
 
     // 从分享进来的待填链接（ShareActivity 带过来的）。页面加载完后填进聊天输入框。
     private var pendingSharedUrl: String? = null
@@ -86,6 +118,8 @@ class MainActivity : Activity() {
         webView = findViewById(R.id.webview)
         btnFloat = findViewById(R.id.btn_float)
         btnReload = findViewById(R.id.btn_reload)
+        btnPip = findViewById(R.id.btn_pip)
+        topBar = findViewById(R.id.top_bar)
         tvStatus = findViewById(R.id.tv_status)
 
         setupWebView()
@@ -96,6 +130,24 @@ class MainActivity : Activity() {
 
         btnFloat.setOnClickListener { onFloatButtonClick() }
         btnReload.setOnClickListener { webView.reload() }
+        btnPip.setOnClickListener { enterCallPip() }
+
+        // 小窗按钮（静音/挂断）的广播接收
+        val pipFilter = IntentFilter().apply {
+            addAction(ACTION_PIP_MUTE)
+            addAction(ACTION_PIP_HANGUP)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pipActionReceiver, pipFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(pipActionReceiver, pipFilter)
+        }
+
+        // 悬浮窗“小窗”按钮带进来的：直接进小窗通话
+        if (intent?.getBooleanExtra(EXTRA_ENTER_PIP, false) == true) {
+            pipArmed = true
+            window.decorView.post { enterCallPip() }
+        }
 
         // 首次打开先要麦克风权限（语音通话必须）
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -119,6 +171,11 @@ class MainActivity : Activity() {
         checkPendingShare()
         // 页面多半已经加载好了，直接尝试填；没加载好时 onPageFinished 会再触发
         if (pendingSharedUrl != null) tryFillSharedUrl()
+        // 悬浮窗“小窗”按钮带进来的：进小窗通话
+        if (intent?.getBooleanExtra(EXTRA_ENTER_PIP, false) == true) {
+            pipArmed = true
+            window.decorView.post { enterCallPip() }
+        }
     }
 
     /** 从分享队列取一条待填链接（ShareActivity 存的，进程被杀也不丢）。 */
@@ -636,7 +693,125 @@ class MainActivity : Activity() {
             (webView.parent as? android.view.ViewGroup)?.removeView(webView)
             webView.destroy()
         }
+        try {
+            unregisterReceiver(pipActionReceiver)
+        } catch (e: Exception) {
+            // 没注册上过就算了
+        }
         super.onDestroy()
+    }
+
+    /**
+     * 进小窗通话（画中画）：整个网页（含通话的头像/麦克风/扬声器按钮）缩成一个
+     * 浮在其他 App 上面的小窗，不重载页面，通话不断；点小窗回到全屏。
+     * 小窗上带两个系统按钮：静音、挂断（点了去点网页里的对应按钮）。
+     */
+    private fun enterCallPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            tvStatus.text = "状态：这台手机系统太旧，不支持小窗"
+            return
+        }
+        pipArmed = true
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(9, 16))
+        if (::webView.isInitialized) {
+            val rect = Rect()
+            webView.getGlobalVisibleRect(rect)
+            builder.setSourceRectHint(rect)
+        }
+        val muteIntent = PendingIntent.getBroadcast(
+            this, 10, Intent(ACTION_PIP_MUTE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val hangupIntent = PendingIntent.getBroadcast(
+            this, 11, Intent(ACTION_PIP_HANGUP).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        builder.setActions(
+            listOf(
+                RemoteAction(
+                    Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now),
+                    "静音", "静音或取消静音", muteIntent
+                ),
+                RemoteAction(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "挂断", "结束通话", hangupIntent
+                )
+            )
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+：切走 App 时自动进小窗，缩放不闪
+            builder.setAutoEnterEnabled(true)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        try {
+            enterPictureInPictureMode(builder.build())
+        } catch (e: Exception) {
+            tvStatus.text = "状态：小窗启动失败，手机可能不支持"
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // 点过“小窗通话”之后，切走 App 自动缩成小窗，通话界面不消失
+        if (pipArmed && !inPip) enterCallPip()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        // 小窗里只留网页本身，顶栏藏掉；悬浮球也先藏起来，免得两个窗叠着
+        if (::topBar.isInitialized) {
+            topBar.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        }
+        setFloatBallVisible(!isInPictureInPictureMode)
+    }
+
+    private fun setFloatBallVisible(visible: Boolean) {
+        if (!FloatService.isRunning) return
+        val intent = Intent(this, FloatService::class.java).apply {
+            action = FloatService.ACTION_SET_BALL_VISIBLE
+            putExtra(FloatService.EXTRA_BALL_VISIBLE, visible)
+        }
+        startService(intent)
+    }
+
+    /**
+     * 小窗按钮（静音/挂断）：去点网页通话界面里对应的按钮。
+     * 网页按钮没有固定 id，只能按文字/aria-label 猜，点没点上状态栏会写。
+     */
+    private fun clickWebCallButton(mute: Boolean) {
+        if (!::webView.isInitialized) return
+        val words = if (mute) {
+            listOf("静音", "取消静音", "麦克风", "mute", "microphone")
+        } else {
+            listOf("挂断", "结束通话", "结束", "hang up", "end call")
+        }
+        val wordsJson = org.json.JSONArray(words).toString()
+        val js = """
+            (function() {
+              var words = $wordsJson;
+              var btns = document.querySelectorAll('button, [role="button"]');
+              for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                var label = ((b.getAttribute('aria-label') || '') + ' ' +
+                             (b.getAttribute('title') || '') + ' ' +
+                             (b.textContent || '')).toLowerCase();
+                for (var j = 0; j < words.length; j++) {
+                  if (label.indexOf(words[j].toLowerCase()) >= 0) { b.click(); return 'clicked'; }
+                }
+              }
+              return 'notfound';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            val ok = result?.contains("clicked") == true
+            val what = if (mute) "静音" else "挂断"
+            tvStatus.text = if (ok) "状态：小窗已点$what" else "状态：小窗没找到网页的${what}按钮"
+        }
     }
 
     /** 刷新顶栏状态文字和按钮文字 */

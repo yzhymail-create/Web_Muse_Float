@@ -43,6 +43,12 @@
             android:text="回到 Muse" />
 
         <Button
+            android:id="@+id/btn_pip_float"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="小窗" />
+
+        <Button
             android:id="@+id/btn_collapse"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

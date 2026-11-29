@@ -47,7 +47,8 @@
             android:name=".MainActivity"
             android:exported="true"
             android:screenOrientation="portrait"
-            android:configChanges="keyboardHidden|orientation|screenSize">
+            android:supportsPictureInPicture="true"
+            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout">
             <!--
               竖屏锁定 + configChanges：避免 Activity 被重建。
               Activity 一重建，WebView 就得重载网页，正在通的语音就断了。

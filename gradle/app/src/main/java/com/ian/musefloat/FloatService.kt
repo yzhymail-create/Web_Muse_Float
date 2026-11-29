@@ -33,6 +33,10 @@ class FloatService : Service() {
         const val CHANNEL_ID = "muse_float_keepalive"
         const val NOTIF_ID = 1
 
+        /** MainActivity 进/出小窗时让悬浮球藏起来/回来 */
+        const val ACTION_SET_BALL_VISIBLE = "com.ian.musefloat.SET_BALL_VISIBLE"
+        const val EXTRA_BALL_VISIBLE = "ball_visible"
+
         /** 供 MainActivity 刷新按钮文字用（只反映本进程内的状态） */
         @Volatile
         var isRunning = false
@@ -88,6 +92,10 @@ class FloatService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 小窗模式时把悬浮球藏起来，免得两个窗叠着；回来再显示
+        if (intent?.action == ACTION_SET_BALL_VISIBLE && ::floatWindow.isInitialized) {
+            floatWindow.setBallVisible(intent.getBooleanExtra(EXTRA_BALL_VISIBLE, true))
+        }
         // 被系统杀掉后尽量拉起来（START_STICKY：系统会在资源允许时重建服务）
         return START_STICKY
     }
