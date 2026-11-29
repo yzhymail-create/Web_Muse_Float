@@ -1,0 +1,116 @@
+package com.ian.musefloat
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+
+/**
+ * 前台服务：保活 + 悬浮窗宿主。
+ *
+ * 这是手动编译版（manual-build），与 Gradle 版功能完全一致，
+ * 唯一区别是通知用系统自带的 android.app.Notification.Builder，
+ * 不用 androidx 的 NotificationCompat（minSdk 26，系统 Builder 已支持通知渠道）。
+ *
+ * 保活靠三件套：
+ * 1. 前台服务（带常驻通知）：进程优先级提到前台级别，系统内存紧张时最后才杀它。
+ *    类型声明为 microphone（Manifest 里也有），因为通话一直在用麦克风。
+ * 2. PARTIAL_WAKE_LOCK：屏幕关了 CPU 也不睡，网络不断。
+ * 3. 悬浮窗本身是可见窗口：进程带可见窗口时，系统把它当“可见进程”，
+ *    比纯后台进程更不容易被回收。
+ *
+ * 注意：华为 EMUI 还有自己的一套后台管控（应用启动管理），
+ * 即使这三件套齐了，也需要在系统设置里把本应用设为“手动管理”并允许自启动，
+ * 详见 README 华为专项设置。
+ */
+class FloatService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "muse_float_keepalive"
+        const val NOTIF_ID = 1
+
+        /** 供 MainActivity 刷新按钮文字用（只反映本进程内的状态） */
+        @Volatile
+        var isRunning = false
+            private set
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var floatWindow: FloatWindowManager
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+
+        // 1. 唤醒锁：屏幕关了 CPU 也继续跑。设 10 小时到期自动放，防万一漏放耗电。
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseFloat::CallLock").apply {
+            acquire(10 * 60 * 60 * 1000L)
+        }
+
+        // 2. 前台通知（Android 8+ 必须先建通知渠道）
+        createNotificationChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // API 29+ 可以在启动时直接传类型；类型必须是 Manifest 里声明过的子集
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+
+        // 3. 挂悬浮窗
+        floatWindow = FloatWindowManager(this)
+        floatWindow.show()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 被系统杀掉后尽量拉起来（START_STICKY：系统会在资源允许时重建服务）
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        if (::floatWindow.isInitialized) floatWindow.hide()
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        isRunning = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "Muse Float 通话保活", NotificationManager.IMPORTANCE_LOW
+            ).apply { description = "保持 Muse 语音通话在切 App 后不断线" }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        }
+        val pending = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        // 注：minSdk 26，通知优先级由通知渠道的 IMPORTANCE_LOW 决定，
+        // 不用再调已废弃的 setPriority。
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Muse Float 运行中")
+            .setContentText("语音通话保活中，点按回到 Muse")
+            .setContentIntent(pending)
+            .setOngoing(true)
+            .build()
+    }
+}

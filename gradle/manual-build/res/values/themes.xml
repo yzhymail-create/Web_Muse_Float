@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 无 ActionBar：顶栏我们自己画，省出屏幕给网页 -->
+    <!-- 手动编译版：用系统自带 Material 主题，不用 AppCompat 主题 -->
+    <style name="Theme.MuseFloat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/purple_500</item>
+        <item name="android:colorPrimaryDark">@color/purple_700</item>
+        <item name="android:colorAccent">@color/teal_200</item>
+    </style>
+</resources>
