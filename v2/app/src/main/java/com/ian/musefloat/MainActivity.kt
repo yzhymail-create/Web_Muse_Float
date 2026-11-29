@@ -13,9 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.ViewGroup
-import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -25,6 +23,7 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private lateinit var root: LinearLayout
     private lateinit var queue: ShareQueue
     private lateinit var queueText: TextView
     private val micPermissionRequest = 701
@@ -49,89 +48,55 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
-        }
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(4, 4, 4, 4)
-        }
-        fun button(label: String, action: () -> Unit) = Button(this).apply {
-            text = label
-            setOnClickListener { action() }
-        }
+        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE) }
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(4, 4, 4, 4) }
+        fun button(label: String, action: () -> Unit) = Button(this).apply { text = label; setOnClickListener { action() } }
         controls.addView(button("Muse") { webView.loadUrl(MUSE_URL) }, LinearLayout.LayoutParams(0, -2, 1f))
         controls.addView(button("复制下一条") { copyNext() }, LinearLayout.LayoutParams(0, -2, 1f))
         controls.addView(button("悬浮球") { enableOverlay() }, LinearLayout.LayoutParams(0, -2, 1f))
-
-        queueText = TextView(this).apply {
-            setTextColor(Color.DKGRAY)
-            setPadding(12, 6, 12, 6)
-            textSize = 12f
-        }
-        val clear = button("清空待发送") {
-            queue.clear()
-            refreshQueue()
-        }
-        webView = WebView(this)
+        queueText = TextView(this).apply { setTextColor(Color.DKGRAY); setPadding(12, 6, 12, 6); textSize = 12f }
         root.addView(controls)
         root.addView(queueText)
-        root.addView(clear)
+        root.addView(button("清空待发送") { queue.clear(); refreshQueue() })
+        webView = WebView(this)
         root.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
     }
 
     private fun configureWebView() {
-        WebViewPolicy.configure(this, webView) {
-            if (Build.VERSION.SDK_INT >= 23 &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(
-                    this, arrayOf(Manifest.permission.RECORD_AUDIO), micPermissionRequest
-                )
-            }
-        }
-        webView.webViewClient = object : WebViewClient() {
-            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                (view.parent as? ViewGroup)?.removeView(view)
-                view.destroy()
-                webView = WebView(this@MainActivity)
-                WebViewPolicy.configure(this@MainActivity, webView) {
-                    requestMicPermission()
-                }
-                (window.decorView.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as? LinearLayout)
-                    ?.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f))
+        WebViewPolicy.configure(
+            activity = this,
+            webView = webView,
+            requestMicPermission = { requestMicPermission() },
+            onRendererGone = { failedView ->
+                (failedView.parent as? ViewGroup)?.removeView(failedView)
+                failedView.destroy()
+                webView = WebView(this)
+                configureWebView()
+                root.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f))
                 webView.loadUrl(MUSE_URL)
-                Toast.makeText(this@MainActivity, "Muse 页面异常，已尝试重新加载", Toast.LENGTH_LONG).show()
-                return true
+                Toast.makeText(this, "Muse 页面异常，已尝试重新加载", Toast.LENGTH_LONG).show()
+                true
             }
-        }
+        )
     }
 
     private fun requestMicPermission() {
         if (Build.VERSION.SDK_INT >= 23 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), micPermissionRequest)
-        }
+        ) ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), micPermissionRequest)
     }
 
     private fun handleShareIntent(source: Intent?) {
         if (source?.action != Intent.ACTION_SEND) return
         val item = queue.addFromIntent(source)
-        Toast.makeText(
-            this,
-            if (item == null) "未识别到有效网页链接" else "已加入待发送队列",
-            Toast.LENGTH_SHORT
-        ).show()
+        Toast.makeText(this, if (item == null) "未识别到有效网页链接" else "已加入待发送队列", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshQueue() {
         if (!::queueText.isInitialized) return
         val items = queue.all()
-        queueText.text = "待发送：${items.size}\n" +
-            items.take(3).joinToString("\n") { it.url }
+        queueText.text = "待发送：${items.size}\n" + items.take(3).joinToString("\n") { it.url }
     }
 
     private fun copyNext() {
@@ -158,11 +123,7 @@ class MainActivity : Activity() {
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest
-            )
-        }
+        ) ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
     }
 
     override fun onDestroy() {
@@ -173,7 +134,5 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    companion object {
-        private const val MUSE_URL = "https://muse.ai"
-    }
+    companion object { private const val MUSE_URL = "https://muse.ai" }
 }
