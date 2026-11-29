@@ -96,7 +96,10 @@ class FloatWindowManager(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!dragging && !expanded) {
+                    if (dragging) {
+                        // 拖完记住位置，下次打开还在原处
+                        savePosition(p.x, p.y)
+                    } else if (!expanded) {
                         // 收起状态下点一下 = 展开
                         expand()
                     }
@@ -115,10 +118,19 @@ class FloatWindowManager(private val context: Context) {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            // 初始位置：屏幕右侧、约 1/3 高度处
+            // 初始位置：优先用上次拖到的位置（并夹回屏幕内，防横竖屏/分辨率变化后跑出屏幕）；
+            // 没存过就用默认：屏幕右侧、约 1/3 高度处
             val metrics = context.resources.displayMetrics
-            x = metrics.widthPixels - dp(80)
-            y = metrics.heightPixels / 3
+            val prefs = context.getSharedPreferences("muse_float", Context.MODE_PRIVATE)
+            val savedX = prefs.getInt("float_x", -1)
+            val savedY = prefs.getInt("float_y", -1)
+            if (savedX >= 0 && savedY >= 0) {
+                x = savedX.coerceIn(0, (metrics.widthPixels - dp(64)).coerceAtLeast(0))
+                y = savedY.coerceIn(0, (metrics.heightPixels - dp(64)).coerceAtLeast(0))
+            } else {
+                x = metrics.widthPixels - dp(80)
+                y = metrics.heightPixels / 3
+            }
         }
         windowManager.addView(rootView, params)
         isShowing = true
@@ -156,6 +168,12 @@ class FloatWindowManager(private val context: Context) {
         collapsedView?.visibility = View.VISIBLE
         expandedView?.visibility = View.GONE
         windowManager.updateViewLayout(rootView, params)
+    }
+
+    /** 把悬浮窗位置存下来，下次打开恢复 */
+    private fun savePosition(x: Int, y: Int) {
+        context.getSharedPreferences("muse_float", Context.MODE_PRIVATE)
+            .edit().putInt("float_x", x).putInt("float_y", y).apply()
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()

@@ -11,8 +11,10 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -43,7 +45,6 @@ class MainActivity : Activity() {
 
     companion object {
         const val MUSE_URL = "https://muse.ai"
-        const val EXTRA_SHARED_URL = "shared_url"
         private const val REQ_MIC = 1
         private const val REQ_NOTIFICATION = 2
     }
@@ -90,9 +91,8 @@ class MainActivity : Activity() {
         setupWebView()
         webView.loadUrl(MUSE_URL)
 
-        // 从分享进来时带的链接：先存着，等页面加载完再填
-        pendingSharedUrl = intent?.getStringExtra(EXTRA_SHARED_URL)
-        lastSharedUrl = pendingSharedUrl
+        // 有从分享进来的待填链接就先取出来，等页面加载完再填
+        checkPendingShare()
 
         btnFloat.setOnClickListener { onFloatButtonClick() }
         btnReload.setOnClickListener { webView.reload() }
@@ -116,12 +116,18 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val url = intent?.getStringExtra(EXTRA_SHARED_URL) ?: return
+        checkPendingShare()
+        // 页面多半已经加载好了，直接尝试填；没加载好时 onPageFinished 会再触发
+        if (pendingSharedUrl != null) tryFillSharedUrl()
+    }
+
+    /** 从分享队列取一条待填链接（ShareActivity 存的，进程被杀也不丢）。 */
+    private fun checkPendingShare() {
+        if (pendingSharedUrl != null) return
+        val url = PendingShareStore(this).take() ?: return
         pendingSharedUrl = url
         lastSharedUrl = url
         fillAttempts = 0
-        // 页面多半已经加载好了，直接尝试填；没加载好时 onPageFinished 会再触发
-        tryFillSharedUrl()
     }
 
     /**
@@ -142,7 +148,7 @@ class MainActivity : Activity() {
               var text = ${org.json.JSONObject.quote(message)};
               var url = ${org.json.JSONObject.quote(url)};
               // 链接特征串：路径最后一段（如微信文章的短码），页面折叠显示时也能对上
-              var token = url.split('/').pop().split('?')[0];
+              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -152,6 +158,10 @@ class MainActivity : Activity() {
               // 发送前基线（防“以前发过同一条链接”误判成功）
               var baseText = count(document.body.innerText || '', token);
               var baseHtml = count(document.body.innerHTML || '', url);
+              // 清掉上次分享留下的旧标记，防连续分享时查到旧节点
+              document.querySelectorAll('[data-muse-target]').forEach(function(e) {
+                e.removeAttribute('data-muse-target');
+              });
               // 优先选看得见的 textarea（避开隐藏的镜像框）
               var tas = document.querySelectorAll('textarea');
               var ta = null;
@@ -352,11 +362,16 @@ class MainActivity : Activity() {
      *    （防“以前发过同一条”误判，也防链接被折叠成卡片时查不到原文）。
      */
     private fun verifySent() {
+        verifySentOnce(allowRetry = true)
+    }
+
+    /** 验证一次；判“没发出（记录里没有）”时隔 3 秒再验一次，防网络慢/渲染慢误判。 */
+    private fun verifySentOnce(allowRetry: Boolean) {
         val url = lastSharedUrl ?: return
         val js = """
             (function() {
               var url = ${org.json.JSONObject.quote(url)};
-              var token = url.split('/').pop().split('?')[0];
+              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -399,9 +414,14 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "已填好，点发送即可", Toast.LENGTH_SHORT).show()
                 }
                 else -> {
-                    diagSend = "没发出(记录里没有)"
-                    updateDiag()
-                    Toast.makeText(this, "没发出去，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                    if (allowRetry) {
+                        // 可能只是还没渲染出来，3 秒后再验一次再下结论
+                        webView.postDelayed({ verifySentOnce(allowRetry = false) }, 3000)
+                    } else {
+                        diagSend = "没发出(记录里没有)"
+                        updateDiag()
+                        Toast.makeText(this, "没发出去，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -452,10 +472,33 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 // 页面加载完：有待填的分享链接就填（React 渲染可能稍晚，函数内会重试）
+                checkPendingShare()
                 if (pendingSharedUrl != null) {
                     fillAttempts = 0
                     tryFillSharedUrl()
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                // WebView 渲染进程崩溃/被系统回收：不处理的话系统会杀掉整个 App。
+                // 销毁旧 WebView、换一个新的重载 muse.ai；Cookie 还在，登录态不丢，
+                // 待填链接在 PendingShareStore 里，也不受影响。
+                if (view != null && view == webView) {
+                    val parent = view.parent as? ViewGroup
+                    val params = view.layoutParams
+                    parent?.removeView(view)
+                    view.destroy()
+                    val fresh = WebView(this@MainActivity)
+                    fresh.layoutParams = params
+                    parent?.addView(fresh)
+                    webView = fresh
+                    setupWebView()
+                    webView.loadUrl(MUSE_URL)
+                }
+                return true
             }
 
             override fun shouldOverrideUrlLoading(
@@ -481,6 +524,13 @@ class MainActivity : Activity() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 // 网页（WebRTC getUserMedia）申请麦克风/摄像头。
                 // 注意：WebView 默认是全部拒绝，不重写这个方法，网页永远拿不到麦克风。
+                // 安全加固（ChatGPT 审查建议）：只允许 muse.ai 域名的页面申请麦克风，
+                // 聊天里点开的其他网站一律拒绝，防第三方页面偷偷开麦。
+                val host = request.origin?.host ?: ""
+                if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+                    request.deny()
+                    return
+                }
                 val audioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 if (audioGranted) {
@@ -519,6 +569,7 @@ class MainActivity : Activity() {
         if (FloatService.isRunning) {
             // 已经在跑：点一下就是关闭
             stopService(Intent(this, FloatService::class.java))
+            setFloatEnabledPref(false)
             updateStatus()
             return
         }
@@ -550,8 +601,19 @@ class MainActivity : Activity() {
         }
         // 3. 启动前台服务 + 悬浮窗
         startForegroundService(Intent(this, FloatService::class.java))
+        setFloatEnabledPref(true)
         updateStatus()
     }
+
+    /** 记住用户是否开过保活：服务被系统杀掉后，状态栏能提示重新开启（异常恢复提示） */
+    private fun setFloatEnabledPref(enabled: Boolean) {
+        getSharedPreferences("muse_float", MODE_PRIVATE)
+            .edit().putBoolean("float_enabled", enabled).apply()
+    }
+
+    private fun floatEnabledPref(): Boolean =
+        getSharedPreferences("muse_float", MODE_PRIVATE)
+            .getBoolean("float_enabled", false)
 
     override fun onResume() {
         super.onResume()
@@ -589,6 +651,7 @@ class MainActivity : Activity() {
             !micOk -> "状态：未给麦克风权限，语音通话无法使用"
             !overlayOk -> "状态：未开悬浮窗权限"
             FloatService.isRunning -> "状态：悬浮窗运行中，切 App 通话不断"
+            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
             else -> "状态：就绪，点“开悬浮窗”开始保活"
         }
     }

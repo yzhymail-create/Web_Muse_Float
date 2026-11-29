@@ -37,6 +37,13 @@ class FloatService : Service() {
         @Volatile
         var isRunning = false
             private set
+
+        /**
+         * 保活服务启动被系统拒绝过（Android 14+ 后台重建麦克风类型服务被拦）。
+         * MainActivity 状态栏读它提示用户重新点“开悬浮窗”；服务成功启动时清掉。
+         */
+        @Volatile
+        var startFailed = false
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -55,11 +62,24 @@ class FloatService : Service() {
         // 2. 前台通知（Android 8+ 必须先建通知渠道）
         createNotificationChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // API 29+ 可以在启动时直接传类型；类型必须是 Manifest 里声明过的子集
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // API 29+ 可以在启动时直接传类型；类型必须是 Manifest 里声明过的子集
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            startFailed = false
+        } catch (e: Exception) {
+            // Android 14+：App 在后台被杀后，系统重建麦克风类型前台服务可能被拒
+            // （后台不许新起需要麦克风的前台服务）。不崩：记下失败，
+            // 发一条普通通知提醒用户重新打开 App，然后停掉自己；
+            // 用户回到前台点“开悬浮窗”时再启动就能成功。
+            startFailed = true
+            isRunning = false
+            notifyStartFailed()
+            stopSelf()
+            return
         }
 
         // 3. 挂悬浮窗
@@ -82,6 +102,27 @@ class FloatService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /** 保活服务启动被系统拒绝时，发一条普通通知提醒用户重新打开 App。 */
+    private fun notifyStartFailed() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        }
+        val pending = PendingIntent.getActivity(
+            this, 1, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Muse Float 保活已停止")
+            .setContentText("系统拦下了后台重启，点按打开 App 再开悬浮窗")
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIF_ID + 1, notification)
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

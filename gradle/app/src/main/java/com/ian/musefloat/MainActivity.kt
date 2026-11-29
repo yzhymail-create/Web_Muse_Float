@@ -9,8 +9,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -46,6 +48,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnFloat: Button
     private lateinit var btnReload: Button
     private lateinit var tvStatus: TextView
+
+    // 从分享进来的待填链接（ShareActivity 带过来的）。页面加载完后填进聊天输入框。
+    private var pendingSharedUrl: String? = null
+    private var lastSharedUrl: String? = null  // 发送后验证用（查聊天记录里有没有这条）
+    private var fillAttempts = 0
+    // 诊断记录：每一步结果写进状态栏，用户试一次就能看出卡在哪（不再瞎猜 DOM）
+    private var diagFill = "未填"
+    private var diagSend = "未发"
+    // 发送前基线：页面里链接特征串出现次数（防“以前发过同一条”误判成功）
+    private var baseTextCount = 0
+    private var baseHtmlCount = 0
 
     // 网页申请麦克风时，如果 App 还没拿到权限，先把请求存起来，等用户点了允许再放行
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -98,6 +111,9 @@ class MainActivity : AppCompatActivity() {
         setupWebView()
         webView.loadUrl(MUSE_URL)
 
+        // 有从分享进来的待填链接就先取出来，等页面加载完再填
+        checkPendingShare()
+
         btnFloat.setOnClickListener { onFloatButtonClick() }
         btnReload.setOnClickListener { webView.reload() }
 
@@ -113,6 +129,306 @@ class MainActivity : AppCompatActivity() {
             != PackageManager.PERMISSION_GRANTED
         ) {
             requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    /** 已在运行时又从分享进来（ShareActivity 用 SINGLE_TOP 复用本实例）：接住新链接。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        checkPendingShare()
+        // 页面多半已经加载好了，直接尝试填；没加载好时 onPageFinished 会再触发
+        if (pendingSharedUrl != null) tryFillSharedUrl()
+    }
+
+    /** 从分享队列取一条待填链接（ShareActivity 存的，进程被杀也不丢）。 */
+    private fun checkPendingShare() {
+        if (pendingSharedUrl != null) return
+        val url = PendingShareStore(this).take() ?: return
+        pendingSharedUrl = url
+        lastSharedUrl = url
+        fillAttempts = 0
+    }
+
+    /**
+     * 把分享进来的链接填进 muse.ai 的聊天输入框（与 manual-build 版同步，v1.5）。
+     * 填入时给输入框打 data-muse-target 标记，后续找发送按钮、验证都认这个元素；
+     * 同时记录发送前页面里链接出现次数的基线，验证时对比，防假报成功。
+     */
+    private fun tryFillSharedUrl() {
+        val url = pendingSharedUrl ?: return
+        if (!::webView.isInitialized) return
+        val message = "读一下这篇：\n$url"
+        val js = """
+            (function() {
+              var text = ${org.json.JSONObject.quote(message)};
+              var url = ${org.json.JSONObject.quote(url)};
+              // 链接特征串：路径最后一段（如微信文章的短码），页面折叠显示时也能对上
+              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              function count(hay, needle) {
+                if (!needle) return 0;
+                var n = 0, i = 0;
+                while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; }
+                return n;
+              }
+              // 发送前基线（防“以前发过同一条链接”误判成功）
+              var baseText = count(document.body.innerText || '', token);
+              var baseHtml = count(document.body.innerHTML || '', url);
+              // 清掉上次分享留下的旧标记，防连续分享时查到旧节点
+              document.querySelectorAll('[data-muse-target]').forEach(function(e) {
+                e.removeAttribute('data-muse-target');
+              });
+              // 优先选看得见的 textarea（避开隐藏的镜像框）
+              var tas = document.querySelectorAll('textarea');
+              var ta = null;
+              for (var k = 0; k < tas.length; k++) {
+                if (tas[k].offsetParent !== null) { ta = tas[k]; break; }
+              }
+              if (!ta && tas.length) ta = tas[0];
+              if (ta) {
+                ta.setAttribute('data-muse-target', '1');
+                var setter = Object.getOwnPropertyDescriptor(
+                  window.HTMLTextAreaElement.prototype, 'value').set;
+                setter.call(ta, text);
+                ta.dispatchEvent(new Event('input', {bubbles: true}));
+                ta.dispatchEvent(new Event('change', {bubbles: true}));
+                ta.focus();
+                return (ta.value.indexOf(text) >= 0 ? 'ta-ok' : 'ta-fail') + '|' + baseText + '|' + baseHtml;
+              }
+              var ce = document.querySelector('[contenteditable="true"]') ||
+                       document.querySelector('[role="textbox"]');
+              if (ce) {
+                ce.setAttribute('data-muse-target', '1');
+                ce.focus();
+                document.execCommand('insertText', false, text);
+                // 富文本编辑器（ProseMirror/Slate 等）靠 InputEvent 同步内部状态
+                try {
+                  ce.dispatchEvent(new InputEvent('input',
+                    {inputType: 'insertText', data: text, bubbles: true}));
+                } catch (e) {
+                  ce.dispatchEvent(new Event('input', {bubbles: true}));
+                }
+                return ((ce.innerText || '').indexOf(text) >= 0 ? 'ce-ok' : 'ce-fail') + '|' + baseText + '|' + baseHtml;
+              }
+              return 'none|' + baseText + '|' + baseHtml;
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            // 返回格式："ta-ok|基线正文次数|基线HTML次数"（带引号）
+            val raw = result?.trim('"') ?: ""
+            val parts = raw.split("|")
+            val status = parts.getOrNull(0) ?: ""
+            if (parts.size == 3) {
+                baseTextCount = parts[1].toIntOrNull() ?: 0
+                baseHtmlCount = parts[2].toIntOrNull() ?: 0
+            }
+            when (status) {
+                "ta-ok", "ce-ok" -> {
+                    diagFill = if (status == "ta-ok") "填入成功(textarea)" else "填入成功(富文本)"
+                    updateDiag()
+                    pendingSharedUrl = null
+                    webView.postDelayed({ clickSendButton() }, 300)
+                }
+                "ta-fail", "ce-fail" -> {
+                    diagFill = "找到输入框但没填进"
+                    updateDiag()
+                    if (++fillAttempts < 6) {
+                        webView.postDelayed({ tryFillSharedUrl() }, 1500)
+                    } else {
+                        pendingSharedUrl = null
+                        Toast.makeText(this, "没填上，链接已复制，长按输入框粘贴", Toast.LENGTH_LONG).show()
+                    }
+                }
+                else -> {
+                    diagFill = "没找到输入框"
+                    updateDiag()
+                    if (++fillAttempts < 6) {
+                        webView.postDelayed({ tryFillSharedUrl() }, 1500)
+                    } else {
+                        pendingSharedUrl = null
+                        Toast.makeText(this, "没找到输入框，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    /** 把诊断结果写进状态栏，方便用户截图/口述告诉我卡在哪一步。 */
+    private fun updateDiag() {
+        if (::tvStatus.isInitialized) {
+            tvStatus.text = "分享诊断：$diagFill / $diagSend"
+        }
+    }
+
+    /**
+     * 自动发送（与 manual-build 版同步，Gemini 审查后改稳的版本）。
+     * JS 内轮询：输入框附近智能找可用按钮 → 完整指针事件序列点击；
+     * 3 秒内找不到就模拟回车发送兜底。发送后 6 秒验证。
+     */
+    private fun clickSendButton() {
+        val js = """
+            (function() {
+              var maxAttempts = 15;
+              var attempt = 0;
+              function isVisible(el) {
+                return !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+              }
+              function isEnabled(btn) {
+                return !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+              }
+              function findSendButton() {
+                var input = document.querySelector('[data-muse-target="1"]') ||
+                            document.querySelector('textarea') ||
+                            document.querySelector('[contenteditable="true"]') ||
+                            document.querySelector('[role="textbox"]');
+                if (!input) return null;
+                var root = input.closest('form') ||
+                  (input.parentElement && input.parentElement.parentElement);
+                if (!root) return null;
+                var selectors = [
+                  'button[type="submit"]',
+                  'button[aria-label*="Send" i]',
+                  'button[aria-label*="发送"]',
+                  'button[data-testid*="send" i]',
+                  'button[title*="Send" i]',
+                  'button[title*="发送"]'
+                ];
+                for (var i = 0; i < selectors.length; i++) {
+                  // 只在输入框附近找，不回退全页（防误点侧边栏/弹窗的提交按钮）
+                  var btn = root.querySelector(selectors[i]);
+                  if (btn && isVisible(btn) && isEnabled(btn)) return btn;
+                }
+                // 兜底：输入框容器里最后一个带 SVG 的可用按钮，
+                // 但排除麦克风/附件/搜索等图标按钮（防误触）
+                var badWords = ['mic', 'voice', 'attach', 'upload', 'search', 'think',
+                  '麦克风', '语音', '附件', '上传', '搜索', '思考'];
+                var buttons = root.querySelectorAll('button');
+                for (var j = buttons.length - 1; j >= 0; j--) {
+                  var b = buttons[j];
+                  if (!isVisible(b) || !isEnabled(b) || !b.querySelector('svg')) continue;
+                  var label = ((b.getAttribute('aria-label') || '') + ' ' +
+                               (b.getAttribute('title') || '')).toLowerCase();
+                  var bad = false;
+                  for (var k = 0; k < badWords.length; k++) {
+                    if (label.indexOf(badWords[k]) >= 0) { bad = true; break; }
+                  }
+                  if (!bad) return b;
+                }
+                return null;
+              }
+              function triggerClick(el) {
+                var PE = window.PointerEvent || MouseEvent;
+                ['pointerdown', 'pointerup'].forEach(function(type) {
+                  try {
+                    el.dispatchEvent(new PE(type,
+                      { bubbles: true, cancelable: true, view: window,
+                        pointerId: 1, pointerType: 'touch', isPrimary: true }));
+                  } catch (e) {
+                    el.dispatchEvent(new MouseEvent(type,
+                      { bubbles: true, cancelable: true, view: window }));
+                  }
+                });
+                ['mousedown', 'mouseup'].forEach(function(type) {
+                  el.dispatchEvent(new MouseEvent(type,
+                    { bubbles: true, cancelable: true, view: window }));
+                });
+                el.click();
+              }
+              function triggerEnterFallback() {
+                var input = document.querySelector('[data-muse-target="1"]') ||
+                            document.querySelector('textarea') ||
+                            document.querySelector('[contenteditable="true"]') ||
+                            document.querySelector('[role="textbox"]');
+                if (!input) return;
+                input.focus();
+                var eventInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+                                  bubbles: true, cancelable: true };
+                input.dispatchEvent(new KeyboardEvent('keydown', eventInit));
+                input.dispatchEvent(new KeyboardEvent('keypress', eventInit));
+                input.dispatchEvent(new KeyboardEvent('keyup', eventInit));
+              }
+              function trySend() {
+                var btn = findSendButton();
+                if (btn) { triggerClick(btn); return; }
+                if (++attempt < maxAttempts) { setTimeout(trySend, 200); }
+                else { triggerEnterFallback(); }
+              }
+              trySend();
+              return 'started';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { _ ->
+            // JS 内部轮询约 3 秒；等 6 秒后验证（给网络和渲染留时间）
+            webView.postDelayed({ verifySent() }, 6000)
+        }
+    }
+
+    /**
+     * 验证是否真的发出去了（与 manual-build 版同步）。
+     * 三个条件都满足才算发出：标记的那个输入框已清空，且页面里链接
+     * 出现次数比发送前基线增加了。判“没发出”时隔 3 秒再验一次。
+     */
+    private fun verifySent() {
+        verifySentOnce(allowRetry = true)
+    }
+
+    private fun verifySentOnce(allowRetry: Boolean) {
+        val url = lastSharedUrl ?: return
+        val js = """
+            (function() {
+              var url = ${org.json.JSONObject.quote(url)};
+              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              function count(hay, needle) {
+                if (!needle) return 0;
+                var n = 0, i = 0;
+                while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; }
+                return n;
+              }
+              var inputEmpty = true;
+              var target = document.querySelector('[data-muse-target="1"]');
+              if (target) {
+                inputEmpty = target.tagName === 'TEXTAREA'
+                  ? target.value.trim() === ''
+                  : (target.innerText || '').trim() === '';
+              } else {
+                var ta = document.querySelector('textarea');
+                if (ta) { inputEmpty = ta.value.trim() === ''; }
+                else {
+                  var ce = document.querySelector('[contenteditable="true"]') ||
+                           document.querySelector('[role="textbox"]');
+                  if (ce) inputEmpty = (ce.innerText || '').trim() === '';
+                }
+              }
+              var textCount = count(document.body.innerText || '', token);
+              var htmlCount = count(document.body.innerHTML || '', url);
+              var grew = textCount > $baseTextCount || htmlCount > $baseHtmlCount;
+              if (inputEmpty && grew) return 'sent';
+              if (!inputEmpty) return 'not-sent';
+              return 'lost';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            when (result) {
+                "\"sent\"" -> {
+                    diagSend = "已发送(记录里有)"
+                    updateDiag()
+                    Toast.makeText(this, "已发送给 Muse", Toast.LENGTH_SHORT).show()
+                }
+                "\"not-sent\"" -> {
+                    diagSend = "没发出(还在输入框)"
+                    updateDiag()
+                    Toast.makeText(this, "已填好，点发送即可", Toast.LENGTH_SHORT).show()
+                }
+                else -> {
+                    if (allowRetry) {
+                        webView.postDelayed({ verifySentOnce(allowRetry = false) }, 3000)
+                    } else {
+                        diagSend = "没发出(记录里没有)"
+                        updateDiag()
+                        Toast.makeText(this, "没发出去，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 
@@ -132,6 +448,38 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // 页面加载完：有待填的分享链接就填（React 渲染可能稍晚，函数内会重试）
+                checkPendingShare()
+                if (pendingSharedUrl != null) {
+                    fillAttempts = 0
+                    tryFillSharedUrl()
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                // WebView 渲染进程崩溃/被系统回收：不处理的话系统会杀掉整个 App。
+                // 销毁旧 WebView、换一个新的重载 muse.ai；Cookie 还在，登录态不丢，
+                // 待填链接在 PendingShareStore 里，也不受影响。
+                if (view != null && view == webView) {
+                    val parent = view.parent as? ViewGroup
+                    val params = view.layoutParams
+                    parent?.removeView(view)
+                    view.destroy()
+                    val fresh = WebView(this@MainActivity)
+                    fresh.layoutParams = params
+                    parent?.addView(fresh)
+                    webView = fresh
+                    setupWebView()
+                    webView.loadUrl(MUSE_URL)
+                }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -155,8 +503,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 // 网页（WebRTC getUserMedia）申请麦克风/摄像头。
                 // 注意：WebView 默认是全部拒绝，不重写这个方法，网页永远拿不到麦克风。
+                // 安全加固（ChatGPT 审查建议）：只允许 muse.ai 域名的页面申请麦克风，
+                // 聊天里点开的其他网站一律拒绝，防第三方页面偷偷开麦。
+                val host = request.origin?.host ?: ""
+                if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+                    request.deny()
+                    return
+                }
                 val audioGranted = ContextCompat.checkSelfPermission(
-                    this@MainActivity, Manifest.permission.RECORD_AUDIO
+                    this@MainActivity, Manifest.permission.REC_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (audioGranted) {
                     grantAudioOnly(request)
@@ -194,6 +549,7 @@ class MainActivity : AppCompatActivity() {
         if (FloatService.isRunning) {
             // 已经在跑：点一下就是关闭
             stopService(Intent(this, FloatService::class.java))
+            setFloatEnabledPref(false)
             updateStatus()
             return
         }
@@ -225,8 +581,19 @@ class MainActivity : AppCompatActivity() {
         }
         // 3. 启动前台服务 + 悬浮窗
         ContextCompat.startForegroundService(this, Intent(this, FloatService::class.java))
+        setFloatEnabledPref(true)
         updateStatus()
     }
+
+    /** 记住用户是否开过保活：服务被系统杀掉后，状态栏能提示重新开启（异常恢复提示） */
+    private fun setFloatEnabledPref(enabled: Boolean) {
+        getSharedPreferences("muse_float", MODE_PRIVATE)
+            .edit().putBoolean("float_enabled", enabled).apply()
+    }
+
+    private fun floatEnabledPref(): Boolean =
+        getSharedPreferences("muse_float", MODE_PRIVATE)
+            .getBoolean("float_enabled", false)
 
     override fun onResume() {
         super.onResume()
@@ -264,6 +631,7 @@ class MainActivity : AppCompatActivity() {
             !micOk -> "状态：未给麦克风权限，语音通话无法使用"
             !overlayOk -> "状态：未开悬浮窗权限"
             FloatService.isRunning -> "状态：悬浮窗运行中，切 App 通话不断"
+            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
             else -> "状态：就绪，点“开悬浮窗”开始保活"
         }
     }

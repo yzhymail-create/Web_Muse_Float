@@ -46,6 +46,25 @@
             </intent-filter>
         </activity>
 
+        <!--
+          接收系统分享（微信文章分享菜单里能选到 Muse Float 的关键）：
+          声明 ACTION_SEND + text/plain，系统分享面板就会把本应用列出来，
+          和 DeepSeek 的做法一样。ShareActivity 是透明的，拿到链接立刻转主界面。
+          与 manual-build/AndroidManifest.xml 同步（2026-11-29 补齐，此前 Gradle 版缺此声明）。
+        -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".FloatService"
             android:exported="false"
