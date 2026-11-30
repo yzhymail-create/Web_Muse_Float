@@ -20,7 +20,9 @@ object ShareLinkParser {
 
     fun fromIntent(intent: Intent?): String? {
         if (intent?.action != Intent.ACTION_SEND) return null
-        if (intent.type != "text/plain") return null
+        // 放宽类型判断（Gemini 审查）：部分 App 分享时 type 带 charset 参数
+        // （如 "text/plain; charset=utf-8"），严格等于 "text/plain" 会误拒
+        if (intent.type?.lowercase()?.startsWith("text/") != true) return null
 
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         extractHttpUrl(text)?.let { return it }
