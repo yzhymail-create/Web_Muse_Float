@@ -3,16 +3,21 @@ package com.ian.musefloat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -40,6 +45,9 @@ import android.widget.Toast
  *    （前提是 App 已拿到 RECORD_AUDIO；没拿到就先存起来，等用户点了允许再放行）。
  * 4. 悬浮窗 + 前台服务（FloatService）让进程保持“可见”级别，
  *    大幅降低被系统回收的概率。
+ * 5. JS 桥 MuseFloatNotify（与通知功能共用，见工程技术描述 §3.3）：
+ *    本版只提供 copyText——网页复制走原生写系统剪贴板（复制修复，
+ *    见 ~/workspace/muse-float-notify-research/复制失败分析_20261130.md §3.2）。
  */
 class MainActivity : Activity() {
 
@@ -65,12 +73,25 @@ class MainActivity : Activity() {
     // 本次会话已试过且失败的条目 id：不再自动重试，防死循环（下次打开 App 可再试）
     private val triedFailedIds = mutableSetOf<String>()
     // 队列暂停标志：验证判“没发出（还在输入框）”时置位，把输入框留给用户手动点发送，
-    // 防止下一条填入把没发出的文字覆盖掉。下次页面加载完成时解除。
+    // 防止下一条填入把没发出的文字覆盖掉。解除时机：页面加载完成（onPageFinished），
+    // 或新分享进来时查到输入框已空（checkInputEmptyThenResume，修冷读审查 🔴1：
+    // muse.ai 是单页应用，只靠 onPageFinished 解锁会永久锁死）。
     private var shareQueuePaused = false
     private var fillAttempts = 0
     // 诊断记录：每一步结果写进状态栏，用户试一次就能看出卡在哪（不再瞎猜 DOM）
     private var diagFill = "未填"
     private var diagSend = "未发"
+    // 分享结果计数（诊断栏常驻显示）：收到/成功/失败各几次 + 最近一次结果，
+    // 让用户随时能看到自己发了几次、成没成；每一次分享都必须有明确反馈，绝不静默
+    private var shareReceivedCount = 0
+    private var shareSentCount = 0
+    private var shareFailedCount = 0
+    private var lastShareResult = "暂无"
+    // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
+    private var busyDeadlineMs = 0L
+    // 看门狗（修冷读审查 🟡3）：分享链路最后一次有进展的时间 + 看门狗 Runnable 本体
+    private var lastShareProgressMs = 0L
+    private var shareWatchdog: Runnable? = null
     // 发送前基线：页面里链接特征串出现次数（防“以前发过同一条”误判成功）
     private var baseTextCount = 0
     private var baseHtmlCount = 0
@@ -107,6 +128,8 @@ class MainActivity : Activity() {
         shareQueue = ShareQueue(this)
         ShareQueue.migrateLegacyIfNeeded(this)
         shareQueue.resetSendingToPending()
+        // 诊断计数：队列里已有的条目是之前收到还没发完的，先计入“收到”
+        shareReceivedCount = shareQueue.all().size
 
         btnFloat.setOnClickListener { onFloatButtonClick() }
         btnReload.setOnClickListener {
@@ -136,12 +159,60 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // 不在这里解除 not-sent 造成的队列暂停（冷读审查 🟡3）：上一条没发出的
-        // 文字可能还留在输入框等用户手动点发送，新分享进来若解暂停并填入新链接，
-        // 会把没发出的文字顶掉。暂停只在 onPageFinished 解（页面重载后输入框已重置）。
-        // 页面多半已经加载好了，直接开始处理队列；暂停中 processShareQueue 会自行返回，
-        // 没加载好时 onPageFinished 会再触发
-        processShareQueue()
+        shareReceivedCount++
+        // 用户又分享了一条 = 明确的重试信号：清掉本次会话的失败记录，
+        // 让之前失败的条目也能重新自动发送（修冷读审查 🔴2）
+        triedFailedIds.clear()
+        if (shareQueuePaused) {
+            // 队列暂停中（上一条没发出去）：先查输入框里还有没有没发出的文字，
+            // 没有才解除暂停——直接解会把用户正准备手动发送的文字顶掉（原 🟡3 的顾虑）；
+            // 还没发出就保持暂停并明确告诉用户，不再静默（修冷读审查 🔴1）
+            checkInputEmptyThenResume()
+        } else {
+            processShareQueue()
+        }
+        updateDiag()
+    }
+
+    /**
+     * 暂停状态下收到新分享时调用：JS 查当前输入框是否已空。
+     * 空（或页面上已无输入框，说明没发出的文字不在了）→ 解除暂停继续发；
+     * 输入框里还有文字 → 保持暂停并 Toast 说明原因，绝不静默。
+     */
+    private fun checkInputEmptyThenResume() {
+        if (!::webView.isInitialized) { processShareQueue(); return }
+        val js = """
+            (function() {
+              function visible(el) { return !!(el && el.getClientRects().length > 0 && (el.offsetWidth > 0 || el.offsetHeight > 0)); }
+              var tas = document.querySelectorAll('textarea');
+              for (var i = 0; i < tas.length; i++) {
+                if (visible(tas[i])) return tas[i].value.trim() === '' ? 'empty' : 'has-text';
+              }
+              var ce = document.querySelector('[contenteditable="true"]');
+              if (ce && visible(ce)) return (ce.innerText || '').trim() === '' ? 'empty' : 'has-text';
+              // 可见输入框没有时，再查上次填入标记的那个框（可能被通话 UI 盖住了）
+              var t = document.querySelector('[data-muse-target="1"]');
+              if (t) {
+                var v = t.tagName === 'TEXTAREA' ? t.value : (t.innerText || '');
+                if (v.trim() !== '') return 'has-text';
+              }
+              return 'no-input';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            when (result) {
+                "\"empty\"", "\"no-input\"" -> {
+                    shareQueuePaused = false
+                    updateDiag()
+                    processShareQueue()
+                }
+                else -> {
+                    diagSend = "队列暂停中(上一条还没发出去)"
+                    updateDiag()
+                    Toast.makeText(this, "上一条还没发出去，队列暂停中：先点发送，或点刷新重试", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     /**
@@ -156,18 +227,63 @@ class MainActivity : Activity() {
         val item = shareQueue.peek(triedFailedIds) ?: return
         currentShareItem = item
         fillAttempts = 0
+        // 页面忙（通话中输入区被替换）时最长等 3 分钟，见 tryFillSharedUrl 的 busy 分支
+        busyDeadlineMs = System.currentTimeMillis() + 180_000
         shareQueue.markSending(item.id)
-        tryFillSharedUrl(++shareAttemptToken)
+        touchShareProgress()
+        armShareWatchdog(item.id, ++shareAttemptToken)
+        tryFillSharedUrl(shareAttemptToken)
     }
 
-    /** 当前条目处理失败收尾：标记失败保留待重试，本次会话不再自动试，接着处理下一条。 */
-    private fun failCurrentShareItem() {
+    /**
+     * 当前条目处理失败收尾：标记失败保留待重试，本次会话不再自动试，接着处理下一条。
+     * reason 是给用户看的失败原因：每次分享失败都必须明确提示，绝不静默。
+     */
+    private fun failCurrentShareItem(reason: String) {
         val item = currentShareItem ?: return
+        cancelShareWatchdog()
         shareQueue.markFailed(item.id)
         triedFailedIds.add(item.id)
         currentShareItem = null
+        shareFailedCount++
+        lastShareResult = reason
+        updateDiag()
+        Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
         processShareQueue()
     }
+
+    /** 分享链路有进展时调用（填入/发送/验证任一步有回调），看门狗据此判断是否卡死。 */
+    private fun touchShareProgress() {
+        lastShareProgressMs = System.currentTimeMillis()
+    }
+
+    /**
+     * 看门狗（修冷读审查 🟡3）：开始处理一条时启动。
+     * 任一 evaluateJavascript 回调丢失时 currentShareItem 永远不清、队列整会话卡死；
+     * 这里每 30 秒查一次：超过 30 秒没有任何进展就强制按失败收尾。
+     * 页面忙等待期间每 10 秒有一次重查（有进展），不会误杀。
+     */
+    private fun armShareWatchdog(itemId: String, token: Int) {
+        cancelShareWatchdog()
+        val r = object : Runnable {
+            override fun run() {
+                if (currentShareItem?.id != itemId || token != shareAttemptToken) return
+                if (System.currentTimeMillis() - lastShareProgressMs >= 30_000) {
+                    failCurrentShareItem("发送超时没完成，链接已复制，长按粘贴")
+                } else {
+                    webView.postDelayed(this, 10_000)
+                }
+            }
+        }
+        shareWatchdog = r
+        webView.postDelayed(r, 30_000)
+    }
+
+    private fun cancelShareWatchdog() {
+        if (::webView.isInitialized) shareWatchdog?.let { webView.removeCallbacks(it) }
+        shareWatchdog = null
+    }
+
 
     /**
      * 把分享进来的链接填进 muse.ai 的聊天输入框。
@@ -182,6 +298,7 @@ class MainActivity : Activity() {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
         if (!::webView.isInitialized) return
+        touchShareProgress()
         val message = "读一下这篇：\n$url"
         val js = """
             (function() {
@@ -202,13 +319,15 @@ class MainActivity : Activity() {
               document.querySelectorAll('[data-muse-target]').forEach(function(e) {
                 e.removeAttribute('data-muse-target');
               });
-              // 优先选看得见的 textarea（避开隐藏的镜像框）
+              // 只选看得见的 textarea（避开隐藏的镜像框）：
+              // 通话中 composer 被通话条替换时，隐藏镜像框写值能过 value 检查但 React 不认，
+              // 会假报填入成功再连锁锁死队列（冷读审查 🟡1），所以绝不回退到隐藏框
               var tas = document.querySelectorAll('textarea');
               var ta = null;
               for (var k = 0; k < tas.length; k++) {
-                if (tas[k].offsetParent !== null) { ta = tas[k]; break; }
+                if (tas[k].getClientRects().length > 0 &&
+                    (tas[k].offsetWidth > 0 || tas[k].offsetHeight > 0)) { ta = tas[k]; break; }
               }
-              if (!ta && tas.length) ta = tas[0];
               if (ta) {
                 ta.setAttribute('data-muse-target', '1');
                 var setter = Object.getOwnPropertyDescriptor(
@@ -221,6 +340,7 @@ class MainActivity : Activity() {
               }
               var ce = document.querySelector('[contenteditable="true"]') ||
                        document.querySelector('[role="textbox"]');
+              if (ce && !(ce.getClientRects().length > 0 && (ce.offsetWidth > 0 || ce.offsetHeight > 0))) ce = null; // 隐藏的富文本框同样不认
               if (ce) {
                 ce.setAttribute('data-muse-target', '1');
                 ce.focus();
@@ -234,11 +354,17 @@ class MainActivity : Activity() {
                 }
                 return ((ce.innerText || '').indexOf(text) >= 0 ? 'ce-ok' : 'ce-fail') + '|' + baseText + '|' + baseHtml;
               }
-              return 'none|' + baseText + '|' + baseHtml;
+              // 有输入框但全被隐藏（多半在通话）→ busy，延后重查不算失败；
+              // DOM 里压根没有输入框（页面还在加载）→ none，走快速重试
+              var anyInput = tas.length > 0 ||
+                document.querySelector('[contenteditable="true"]') ||
+                document.querySelector('[role="textbox"]');
+              return (anyInput ? 'busy' : 'none') + '|' + baseText + '|' + baseHtml;
             })()
         """.trimIndent()
         webView.evaluateJavascript(js) { result ->
             if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
+            touchShareProgress()
             // 返回格式："ta-ok|基线正文次数|基线HTML次数"（带引号）
             val raw = result?.trim('"') ?: ""
             val parts = raw.split("|")
@@ -262,8 +388,18 @@ class MainActivity : Activity() {
                     if (++fillAttempts < 6) {
                         webView.postDelayed({ tryFillSharedUrl(token) }, 1500)
                     } else {
-                        Toast.makeText(this, "没填上，链接已复制，长按输入框粘贴", Toast.LENGTH_LONG).show()
-                        failCurrentShareItem()
+                        failCurrentShareItem("没填上，链接已复制，长按输入框粘贴")
+                    }
+                }
+                "busy" -> {
+                    // 页面忙（多半在通话，输入区被替换）：不算失败、不烧重试次数，
+                    // 每 10 秒重查一次，最长等 3 分钟（busyDeadlineMs），超时才判失败
+                    diagFill = "页面忙(可能在通话),等输入框回来"
+                    updateDiag()
+                    if (System.currentTimeMillis() < busyDeadlineMs) {
+                        webView.postDelayed({ tryFillSharedUrl(token) }, 10_000)
+                    } else {
+                        failCurrentShareItem("页面忙（可能在通话），没发出去，链接已复制，长按粘贴")
                     }
                 }
                 else -> {
@@ -272,18 +408,22 @@ class MainActivity : Activity() {
                     if (++fillAttempts < 6) {
                         webView.postDelayed({ tryFillSharedUrl(token) }, 1500)
                     } else {
-                        Toast.makeText(this, "没找到输入框，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
-                        failCurrentShareItem()
+                        failCurrentShareItem("没找到输入框，链接已复制，长按粘贴")
                     }
                 }
             }
         }
     }
 
+    /** 分享计数摘要：收到/成功/失败各几次 + 最近一次结果，诊断栏常驻显示。 */
+    private fun shareSummary(): String =
+        "分享：收到$shareReceivedCount 成功$shareSentCount 失败$shareFailedCount / 最近：$lastShareResult"
+
     /** 把诊断结果写进状态栏，方便用户截图/口述告诉我卡在哪一步。 */
     private fun updateDiag() {
         if (::tvStatus.isInitialized) {
-            tvStatus.text = "分享诊断：$diagFill / $diagSend"
+            val pauseNote = if (shareQueuePaused) " / 队列暂停中" else ""
+            tvStatus.text = "${shareSummary()} / $diagFill / $diagSend$pauseNote"
         }
     }
 
@@ -299,8 +439,12 @@ class MainActivity : Activity() {
     private fun clickSendButton(token: Int) {
         if (currentShareItem == null) return // 已不在处理任何条目（页面重建等），别乱点
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        touchShareProgress()
         val js = """
             (function() {
+              // 发送结果回传（修冷读审查 🟡2）：clicked/enter/no-input 写到全局变量，
+              // Kotlin 侧 3.5 秒后读回来写进诊断栏，不再静默
+              window.__museSendResult = '';
               var maxAttempts = 15;
               var attempt = 0;
               function isVisible(el) {
@@ -315,9 +459,18 @@ class MainActivity : Activity() {
                             document.querySelector('[contenteditable="true"]') ||
                             document.querySelector('[role="textbox"]');
                 if (!input) return null;
-                var root = input.closest('form') ||
-                  (input.parentElement && input.parentElement.parentElement);
-                if (!root) return null;
+                // 查找范围（Gemini 审查）：form 优先；没有 form 时从输入框向上最多找 5 层
+                // 容器——现代 React 聊天框按钮与输入框之间常隔 3~4 层 div，只找 2 层会漏；
+                // 但不回退全页，防误点侧边栏/弹窗的提交按钮
+                var roots = [];
+                var form = input.closest('form');
+                if (form) roots.push(form);
+                var node = input.parentElement;
+                for (var d = 0; d < 5 && node && node !== document.body; d++) {
+                  roots.push(node);
+                  node = node.parentElement;
+                }
+                if (!roots.length) return null;
                 var selectors = [
                   'button[type="submit"]',
                   'button[aria-label*="Send" i]',
@@ -326,16 +479,17 @@ class MainActivity : Activity() {
                   'button[title*="Send" i]',
                   'button[title*="发送"]'
                 ];
-                for (var i = 0; i < selectors.length; i++) {
-                  // 只在输入框附近找，不回退全页（防误点侧边栏/弹窗的提交按钮）
-                  var btn = root.querySelector(selectors[i]);
-                  if (btn && isVisible(btn) && isEnabled(btn)) return btn;
+                for (var r = 0; r < roots.length; r++) {
+                  for (var i = 0; i < selectors.length; i++) {
+                    var btn = roots[r].querySelector(selectors[i]);
+                    if (btn && isVisible(btn) && isEnabled(btn)) return btn;
+                  }
                 }
                 // 兜底：输入框容器里最后一个带 SVG 的可用按钮，
                 // 但排除麦克风/附件/搜索等图标按钮（防误触）
                 var badWords = ['mic', 'voice', 'attach', 'upload', 'search', 'think',
                   '麦克风', '语音', '附件', '上传', '搜索', '思考'];
-                var buttons = root.querySelectorAll('button');
+                var buttons = roots[roots.length - 1].querySelectorAll('button');
                 for (var j = buttons.length - 1; j >= 0; j--) {
                   var b = buttons[j];
                   if (!isVisible(b) || !isEnabled(b) || !b.querySelector('svg')) continue;
@@ -372,17 +526,18 @@ class MainActivity : Activity() {
                             document.querySelector('textarea') ||
                             document.querySelector('[contenteditable="true"]') ||
                             document.querySelector('[role="textbox"]');
-                if (!input) return;
+                if (!input) { window.__museSendResult = 'no-input'; return; }
                 input.focus();
                 var eventInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
                                   bubbles: true, cancelable: true };
                 input.dispatchEvent(new KeyboardEvent('keydown', eventInit));
                 input.dispatchEvent(new KeyboardEvent('keypress', eventInit));
                 input.dispatchEvent(new KeyboardEvent('keyup', eventInit));
+                window.__museSendResult = 'enter';
               }
               function trySend() {
                 var btn = findSendButton();
-                if (btn) { triggerClick(btn); return; }
+                if (btn) { window.__museSendResult = 'clicked'; triggerClick(btn); return; }
                 if (++attempt < maxAttempts) { setTimeout(trySend, 200); }
                 else { triggerEnterFallback(); }
               }
@@ -392,8 +547,24 @@ class MainActivity : Activity() {
         """.trimIndent()
         webView.evaluateJavascript(js) { _ ->
             if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
-            // JS 内部轮询约 3 秒；等 6 秒后验证（给网络和渲染留时间）
-            webView.postDelayed({ verifySent(token) }, 6000)
+            touchShareProgress()
+            // JS 内部轮询约 3 秒找按钮；3.5 秒后读它回传的结果写进诊断栏（修冷读审查 🟡2，
+            // 不再丢弃返回值静默），再等 2.5 秒验证（总等待与旧版 6 秒一致，给网络和渲染留时间）
+            webView.postDelayed({
+                if (token != shareAttemptToken) return@postDelayed
+                webView.evaluateJavascript("window.__museSendResult || ''") { r ->
+                    if (token != shareAttemptToken) return@evaluateJavascript
+                    touchShareProgress()
+                    diagSend = when (r) {
+                        "\"clicked\"" -> "已点发送按钮"
+                        "\"enter\"" -> "没找到按钮,已模拟回车"
+                        "\"no-input\"" -> "没找到输入框和按钮"
+                        else -> "发送结果未知"
+                    }
+                    updateDiag()
+                    webView.postDelayed({ verifySent(token) }, 2500)
+                }
+            }, 3500)
         }
     }
 
@@ -413,6 +584,7 @@ class MainActivity : Activity() {
     private fun verifySentOnce(token: Int, allowRetry: Boolean) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
+        touchShareProgress()
         val js = """
             (function() {
               var url = ${org.json.JSONObject.quote(url)};
@@ -448,30 +620,37 @@ class MainActivity : Activity() {
         """.trimIndent()
         webView.evaluateJavascript(js) { result ->
             if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
+            touchShareProgress()
             when (result) {
                 "\"sent\"" -> {
+                    cancelShareWatchdog()
                     diagSend = "已发送(记录里有)"
+                    shareSentCount++
+                    lastShareResult = "已发送"
                     updateDiag()
-                    Toast.makeText(this, "已发送给 Muse", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "已发送", Toast.LENGTH_SHORT).show()
                     // 验证通过才出队，然后接着发下一条
                     currentShareItem?.let { shareQueue.markSent(it.id) }
                     currentShareItem = null
                     processShareQueue()
                 }
                 "\"not-sent\"" -> {
+                    cancelShareWatchdog()
                     diagSend = "没发出(还在输入框)"
-                    updateDiag()
-                    Toast.makeText(this, "已填好，点发送即可", Toast.LENGTH_SHORT).show()
+                    shareFailedCount++
+                    lastShareResult = "没发出去(还在输入框)"
                     // 修 Gemini 审查问题 3：只标失败并暂停队列，不立刻处理下一条——
                     // 下一条填入会把用户正准备手动发送的文字覆盖掉。
-                    // 队列在下次 onPageFinished（页面重载/跳转）时恢复；
-                    // 本条已标 FAILED 并记入 triedFailedIds，本次会话不再自动重试。
+                    // 恢复时机：页面重载（onPageFinished），或下次分享进来时查到输入框已空
+                    // （checkInputEmptyThenResume，修冷读审查 🔴1）；暂停状态在诊断栏可见。
                     currentShareItem?.let {
                         shareQueue.markFailed(it.id)
                         triedFailedIds.add(it.id)
                     }
                     currentShareItem = null
                     shareQueuePaused = true
+                    updateDiag()
+                    Toast.makeText(this, "没发出去，已填在输入框里，点发送即可（队列暂停中）", Toast.LENGTH_LONG).show()
                 }
                 else -> {
                     if (allowRetry) {
@@ -479,9 +658,7 @@ class MainActivity : Activity() {
                         webView.postDelayed({ verifySentOnce(token, allowRetry = false) }, 3000)
                     } else {
                         diagSend = "没发出(记录里没有)"
-                        updateDiag()
-                        Toast.makeText(this, "没发出去，链接已复制，长按粘贴", Toast.LENGTH_LONG).show()
-                        failCurrentShareItem()
+                        failCurrentShareItem("没发出去，链接已复制，长按粘贴")
                     }
                 }
             }
@@ -533,6 +710,11 @@ class MainActivity : Activity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
+        // JS 桥（与通知功能共用，见工程技术描述 §3.3）：本版只提供 copyText，
+        // 网页点“复制”时由注入 JS 把文本转过来，原生写系统剪贴板（复制修复）。
+        // 桥对 WebView 内任何页面可见，原生侧做来源校验+截断+限流（见 NotifyBridge）。
+        webView.addJavascriptInterface(NotifyBridge(), "MuseFloatNotify")
+
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
@@ -541,6 +723,8 @@ class MainActivity : Activity() {
                 shareQueuePaused = false
                 // 页面加载完：队列里有待发的就开始处理（React 渲染可能稍晚，填入函数内会重试）
                 processShareQueue()
+                // 注入复制接管 JS（只对 muse.ai 页面，见 injectCopyHook）
+                injectCopyHook(url)
             }
 
             override fun onRenderProcessGone(
@@ -555,12 +739,15 @@ class MainActivity : Activity() {
                     // 若 currentShareItem 不清，processShareQueue 会被防重入拦住，
                     // 队列永久卡死；卡在 SENDING 的条目也要退回待发送才能重试。
                     currentShareItem = null
+                    cancelShareWatchdog()
                     if (::shareQueue.isInitialized) shareQueue.resetSendingToPending()
                     // 递增尝试令牌：旧 WebView 上已投递的延迟回调（填入重试/点击发送/
                     // 发送验证）仍会在主线程触发，靠令牌比对在回调入口直接放弃，
-                    // 不会串台到重建后开始处理的新条目上（双审残余问题）。
+                    // 不会串台到重建后开始处理的新条目上（双审残余问题；修冷读审查 🟡4，
+                    // 此前注释写了要递增但代码没做）。
                     // （removeCallbacksAndMessages 是 Handler 的方法、View 上没有，
                     //  曾误加一行导致编译失败，冷读审查 🔴1 已删）
+                    shareAttemptToken++
                     val parent = view.parent as? ViewGroup
                     val params = view.layoutParams
                     parent?.removeView(view)
@@ -629,6 +816,113 @@ class MainActivity : Activity() {
                 if (pendingPermissionRequest == request) pendingPermissionRequest = null
             }
         }
+    }
+
+    /**
+     * 网页→原生的桥（与通知功能共用同一个桥对象，见工程技术描述 §3.3）。
+     * 本版只提供 copyText（复制修复）；通知的 onNewMessage 后续加在这里。
+     *
+     * 安全边界三件套（桥对 WebView 内任何页面/iframe 都可见）：
+     * 1. 来源校验：当前页面必须是 muse.ai（口径同麦克风校验 isMusePageUrl），
+     *    不是就丢弃——聊天里点开的外部网页也能看到桥，不能让它往剪贴板塞东西；
+     * 2. 文本截断：最多写 100_000 字符；
+     * 3. 限流：两次写入至少间隔 0.5 秒。
+     * 方法返回 void，不向页面返回任何数据，页面无法通过桥探测原生状态。
+     */
+    inner class NotifyBridge {
+        private var lastCopyMs = 0L
+
+        @JavascriptInterface
+        fun copyText(text: String) {
+            // 桥方法在 Binder 线程被调用，切主线程再处理（读 webView.url、写剪贴板）
+            runOnUiThread {
+                if (!::webView.isInitialized) return@runOnUiThread
+                if (!isMusePageUrl(webView.url)) return@runOnUiThread
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastCopyMs < 500) return@runOnUiThread
+                lastCopyMs = now
+                // 写剪贴板照抄 ShareActivity 里已真机验证过的写法
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("muse-copy", text.take(100_000)))
+            }
+        }
+    }
+
+    /**
+     * 判断一个页面 URL 是不是 muse.ai（来源校验口径与麦克风校验一致）：
+     * 必须 https、host 为 muse.ai 或其子域、端口默认、且不带 userInfo。
+     */
+    private fun isMusePageUrl(url: String?): Boolean {
+        val uri = try {
+            Uri.parse(url)
+        } catch (e: Exception) {
+            return false
+        }
+        val host = uri.host?.lowercase() ?: return false
+        return uri.scheme.equals("https", true) &&
+            (host == "muse.ai" || host.endsWith(".muse.ai")) &&
+            (uri.port == -1 || uri.port == 443) &&
+            uri.userInfo == null
+    }
+
+    /**
+     * 注入复制接管 JS（复制修复，见复制失败分析 §3.2）：
+     * 安卓 WebView 对 navigator.clipboard.writeText 支持不完整、点了会静默失败，
+     * 所以在页面里接管 writeText，把文本转给原生桥写系统剪贴板，再返回成功
+     * 让页面以为复制成功；另挂 copy 事件兜底（页面走 execCommand('copy') 时，
+     * 选区文本就是要复制的内容）。
+     *
+     * 只对 muse.ai 页面注入：外部页面不注入，免得接管了它的复制、又被原生
+     * 来源校验丢弃，反把人家的复制弄坏。JS 侧再查一遍 hostname，双保险。
+     * 幂等：JS 首行检查 window.__museCopyInstalled，重载/重建后重复注入无副作用。
+     */
+    private fun injectCopyHook(url: String?) {
+        if (!isMusePageUrl(url)) return
+        val js = """
+            (function() {
+              if (window.__museCopyInstalled) return 'installed';
+              window.__museCopyInstalled = true;
+              var bridge = window.MuseFloatNotify;
+              if (!bridge || typeof bridge.copyText !== 'function') return 'no-bridge';
+              var origClipboard = navigator.clipboard || null;
+              var origWriteText = (origClipboard && typeof origClipboard.writeText === 'function')
+                ? origClipboard.writeText.bind(origClipboard) : null;
+              function isMuseHost() {
+                var h = location.hostname || '';
+                return h === 'muse.ai' || h.endsWith('.muse.ai');
+              }
+              var shim = function(text) {
+                if (!isMuseHost()) {
+                  return origWriteText ? origWriteText(text)
+                    : Promise.reject(new Error('clipboard unavailable'));
+                }
+                try {
+                  bridge.copyText(String(text));
+                  return Promise.resolve();
+                } catch (e) {
+                  return origWriteText ? origWriteText(text) : Promise.reject(e);
+                }
+              };
+              try {
+                // 以原 clipboard 对象为原型建替身：只覆写 writeText，
+                // read/write/readText 等其他方法仍走原对象，不把页面弄坏
+                var shimClipboard = origClipboard ? Object.create(origClipboard) : {};
+                shimClipboard.writeText = shim;
+                Object.defineProperty(navigator, 'clipboard', {
+                  value: shimClipboard,
+                  configurable: true
+                });
+              } catch (e) { /* 定义失败则只靠下面的 copy 事件兜底 */ }
+              document.addEventListener('copy', function() {
+                if (!isMuseHost()) return;
+                var sel = String(window.getSelection() || '');
+                if (sel) { try { bridge.copyText(sel); } catch (e) {} }
+              }, true);
+              return 'installed';
+            })()
+        """.trimIndent()
+        // 结果不处理：注入装不上也不影响页面本身（页面自己的复制该怎样还怎样）
+        webView.evaluateJavascript(js) { }
     }
 
     /**
@@ -725,6 +1019,10 @@ class MainActivity : Activity() {
         // Activity 真正销毁时才释放 WebView（切后台不走这里，走 onPause）。
         // 如果系统在后台把 Activity 回收了，回来时会重建一个新 WebView、重新加载网页，
         // 通话会断一次——前台服务 + 悬浮窗就是为了让这种回收尽量不发生。
+        // 分享队列收尾：卡在 SENDING 的退回待发送，下次打开能重试（冷读审查 🟡3）
+        cancelShareWatchdog()
+        currentShareItem = null
+        if (::shareQueue.isInitialized) shareQueue.resetSendingToPending()
         if (::webView.isInitialized) {
             (webView.parent as? android.view.ViewGroup)?.removeView(webView)
             webView.destroy()
@@ -740,12 +1038,15 @@ class MainActivity : Activity() {
         val overlayOk =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
         btnFloat.text = if (FloatService.isRunning) "关闭悬浮窗" else "开悬浮窗"
-        tvStatus.text = when {
+        val base = when {
             !micOk -> "状态：未给麦克风权限，语音通话无法使用"
             !overlayOk -> "状态：未开悬浮窗权限"
             FloatService.isRunning -> "状态：悬浮窗运行中，切 App 通话不断"
             FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
             else -> "状态：就绪，点“开悬浮窗”开始保活"
         }
+        // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉
+        val text = if (shareReceivedCount > 0) "$base\n${shareSummary()}" else base
+        tvStatus.text = text
     }
 }
