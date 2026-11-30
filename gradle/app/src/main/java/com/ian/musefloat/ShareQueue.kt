@@ -42,7 +42,7 @@ data class ShareItem(
  */
 class ShareQueue(context: Context) {
 
-    enum class AddResult { ADDED, DUPLICATE, FULL }
+    enum class AddResult { ADDED, DUPLICATE, FULL, RETRY }
 
     private val prefs = context.applicationContext.getSharedPreferences(
         PREFS_NAME,
@@ -52,10 +52,22 @@ class ShareQueue(context: Context) {
     /**
      * 把一条链接加入队列。同一链接已在队列中（未发完）时不重复加，
      * 返回 DUPLICATE 让调用方提示用户；队列满（20 条）返回 FULL。
+     * 例外（修冷读审查 🔴2）：同链接的旧条目已是 FAILED 时，用户重新分享就是
+     * 明确的重试信号——把旧条目重置为 PENDING 并返回 RETRY，不要用 DUPLICATE
+     * 挡回，否则失败条目永远发不出去、提示还误导用户以为已处理。
      */
     fun add(url: String): AddResult = synchronized(ShareQueue::class.java) {
         val items = all()
-        if (items.any { it.url == url }) return@synchronized AddResult.DUPLICATE
+        val existing = items.firstOrNull { it.url == url }
+        if (existing != null) {
+            if (existing.state == ShareItem.State.FAILED) {
+                save(items.map {
+                    if (it.id == existing.id) it.copy(state = ShareItem.State.PENDING) else it
+                })
+                return@synchronized AddResult.RETRY
+            }
+            return@synchronized AddResult.DUPLICATE
+        }
         if (items.size >= MAX_ITEMS) return@synchronized AddResult.FULL
         val item = ShareItem(
             id = UUID.randomUUID().toString(),
