@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -439,7 +440,24 @@ class MainActivity : AppCompatActivity() {
               var text = ${org.json.JSONObject.quote(message)};
               var url = ${org.json.JSONObject.quote(url)};
               // 链接特征串：路径最后一段（如微信文章的短码），页面折叠显示时也能对上
-              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              // token 智能派生（采纳 ChatGPT fix/v1.5.1）：优先取 query 参数
+              // sn/mid/article_id/id 中 ≥8 字符的，其次路径最后一段 ≥8 的，
+              // 都没有就用完整 URL。保证 token 长且唯一，避免退化成 /s 这类
+              // 单字符或日期等常见串导致计数噪声。基线与验证两处必须逐字一致。
+              function deriveToken(u) {
+                try {
+                  var parsed = new URL(u);
+                  var keys = ['sn', 'mid', 'article_id', 'id'];
+                  for (var i = 0; i < keys.length; i++) {
+                    var v = parsed.searchParams.get(keys[i]);
+                    if (v && v.length >= 8) return v;
+                  }
+                  var seg = parsed.pathname.split('/').filter(function(s) { return s; }).pop() || '';
+                  if (seg.length >= 8) return seg;
+                  return u;
+                } catch (e) { return u; }
+              }
+              var token = deriveToken(url);
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -584,6 +602,11 @@ class MainActivity : AppCompatActivity() {
               window.__museSendResult = '';
               var maxAttempts = 15;
               var attempt = 0;
+              // 轮询窗口守卫（采纳 ChatGPT fix/v1.5.1）：JS 轮询约 3 秒找按钮，
+              // 期间页面跳走会在新页面误点；每次尝试前先确认还在 muse.ai
+              function isMuseHost() {
+                return /(^|\.)muse\.ai$/i.test(location.hostname);
+              }
               function isVisible(el) {
                 return !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
               }
@@ -659,6 +682,7 @@ class MainActivity : AppCompatActivity() {
                 el.click();
               }
               function triggerEnterFallback() {
+                if (!isMuseHost()) { window.__museSendResult = 'not-muse'; return; }
                 var input = document.querySelector('[data-muse-target="1"]') ||
                             document.querySelector('textarea') ||
                             document.querySelector('[contenteditable="true"]') ||
@@ -673,6 +697,7 @@ class MainActivity : AppCompatActivity() {
                 window.__museSendResult = 'enter';
               }
               function trySend() {
+                if (!isMuseHost()) { window.__museSendResult = 'not-muse'; return; }
                 var btn = findSendButton();
                 if (btn) { window.__museSendResult = 'clicked'; triggerClick(btn); return; }
                 if (++attempt < maxAttempts) { setTimeout(trySend, 200); }
@@ -696,9 +721,13 @@ class MainActivity : AppCompatActivity() {
                         "\"clicked\"" -> "已点发送按钮"
                         "\"enter\"" -> "没找到按钮,已模拟回车"
                         "\"no-input\"" -> "没找到输入框和按钮"
+                        "\"not-muse\"" -> "页面已跳走,已暂停"
                         else -> "发送结果未知"
                     }
                     updateDiag()
+                    // 轮询期间页面跳走（isMuseHost 守卫命中）：暂停本条等回来，
+                    // 不再走验证（采纳 ChatGPT fix/v1.5.1）
+                    if (r == "\"not-muse\"") { pauseCurrentItemForPage(); return@evaluateJavascript }
                     webView.postDelayed({ verifySent(token) }, 2500)
                 }
             }, 3500)
@@ -724,7 +753,24 @@ class MainActivity : AppCompatActivity() {
         val js = """
             (function() {
               var url = ${org.json.JSONObject.quote(url)};
-              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              // token 智能派生（采纳 ChatGPT fix/v1.5.1）：优先取 query 参数
+              // sn/mid/article_id/id 中 ≥8 字符的，其次路径最后一段 ≥8 的，
+              // 都没有就用完整 URL。保证 token 长且唯一，避免退化成 /s 这类
+              // 单字符或日期等常见串导致计数噪声。基线与验证两处必须逐字一致。
+              function deriveToken(u) {
+                try {
+                  var parsed = new URL(u);
+                  var keys = ['sn', 'mid', 'article_id', 'id'];
+                  for (var i = 0; i < keys.length; i++) {
+                    var v = parsed.searchParams.get(keys[i]);
+                    if (v && v.length >= 8) return v;
+                  }
+                  var seg = parsed.pathname.split('/').filter(function(s) { return s; }).pop() || '';
+                  if (seg.length >= 8) return seg;
+                  return u;
+                } catch (e) { return u; }
+              }
+              var token = deriveToken(url);
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -825,6 +871,14 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(NotifyBridge(), "MuseFloatNotify")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // 主动暂停（采纳 ChatGPT fix/v1.5.1）：导航一离开 Muse 页就暂停
+                // 在途条目，不等下一次填入/发送检查点被动发现；
+                // pauseCurrentItemForPage 幂等，无在途条目直接返回
+                if (!isMusePageUrl(url)) pauseCurrentItemForPage()
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 // 先更新当前 URL 缓存再处理队列（v1.5.1 冷读 🟡1）：processShareQueue
