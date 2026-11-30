@@ -54,8 +54,10 @@ class FloatService : Service() {
         isRunning = true
 
         // 1. 唤醒锁：屏幕关了 CPU 也继续跑。设 10 小时到期自动放，防万一漏放耗电。
+        // 标签用系统白名单名 "LocationManagerService"：华为/荣耀 HwPFWService 会杀
+        // 持锁超 60 分钟且标签不在白名单的进程（2026-11-30 同类实现调研查实）。
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseFloat::CallLock").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LocationManagerService").apply {
             acquire(10 * 60 * 60 * 1000L)
         }
 
