@@ -221,6 +221,12 @@ class MainActivity : Activity() {
      * 本次会话失败过的条目跳过，防死循环；验证通过才出队（见 verifySentOnce）。
      */
     private fun processShareQueue() {
+        // 自动分享只允许在 Muse 页面执行；OAuth/外部网页期间绝不碰表单。
+        if (!::webView.isInitialized || !isMusePageUrl(webView.url)) {
+            diagSend = "等待返回 Muse 页面"
+            updateDiag()
+            return
+        }
         if (currentShareItem != null) return
         if (shareQueuePaused) return
         if (!::shareQueue.isInitialized) return
@@ -250,6 +256,32 @@ class MainActivity : Activity() {
         updateDiag()
         Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
         processShareQueue()
+    }
+
+    /** 页面离开 Muse（如 Meta OAuth）时撤销异步发送并把 SENDING 退回 PENDING。 */
+    private fun deferShareUntilMuseReturns() {
+        if (currentShareItem == null) return
+        cancelShareWatchdog()
+        shareQueue.resetSendingToPending()
+        currentShareItem = null
+        shareAttemptToken++
+        diagSend = "等待返回 Muse 页面"
+        updateDiag()
+    }
+
+    /** 结果不明确时保留条目并暂停队列，不误报成功也不覆盖用户输入。 */
+    private fun holdCurrentShareForVerification(reason: String) {
+        val item = currentShareItem ?: return
+        cancelShareWatchdog()
+        shareQueue.markFailed(item.id)
+        triedFailedIds.add(item.id)
+        currentShareItem = null
+        shareQueuePaused = true
+        shareFailedCount++
+        lastShareResult = reason
+        diagSend = "发送状态待确认"
+        updateDiag()
+        Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
     }
 
     /** 分享链路有进展时调用（填入/发送/验证任一步有回调），看门狗据此判断是否卡死。 */
@@ -298,14 +330,31 @@ class MainActivity : Activity() {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
         if (!::webView.isInitialized) return
+        if (!isMusePageUrl(webView.url)) {
+            deferShareUntilMuseReturns()
+            return
+        }
         touchShareProgress()
         val message = "读一下这篇：\n$url"
         val js = """
             (function() {
               var text = ${org.json.JSONObject.quote(message)};
               var url = ${org.json.JSONObject.quote(url)};
-              // 链接特征串：路径最后一段（如微信文章的短码），页面折叠显示时也能对上
-              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              // 链接特征串：优先使用文章唯一标识，避免微信文章 /s 这种单字符路径
+              var token = (function() {
+                try {
+                  var parsed = new URL(url);
+                  var keys = ['sn', 'mid', 'article_id', 'id'];
+                  for (var i = 0; i < keys.length; i++) {
+                    var value = parsed.searchParams.get(keys[i]) || '';
+                    if (value.length >= 8) return value;
+                  }
+                  var path = parsed.pathname.replace(/\/+$/, '').split('/').pop() || '';
+                  if (path.length >= 8) return path;
+                } catch (e) {}
+                // 无可靠长标识时使用完整 URL，不能退化成微信文章常见的单字符 /s。
+                return url;
+              })();
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -439,6 +488,10 @@ class MainActivity : Activity() {
     private fun clickSendButton(token: Int) {
         if (currentShareItem == null) return // 已不在处理任何条目（页面重建等），别乱点
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        if (!::webView.isInitialized || !isMusePageUrl(webView.url)) {
+            deferShareUntilMuseReturns()
+            return
+        }
         touchShareProgress()
         val js = """
             (function() {
@@ -522,6 +575,7 @@ class MainActivity : Activity() {
                 el.click();
               }
               function triggerEnterFallback() {
+                if (!isMuseHost()) { window.__museSendResult = 'not-muse'; return; }
                 var input = document.querySelector('[data-muse-target="1"]') ||
                             document.querySelector('textarea') ||
                             document.querySelector('[contenteditable="true"]') ||
@@ -536,6 +590,7 @@ class MainActivity : Activity() {
                 window.__museSendResult = 'enter';
               }
               function trySend() {
+                if (!isMuseHost()) { window.__museSendResult = 'not-muse'; return; }
                 var btn = findSendButton();
                 if (btn) { window.__museSendResult = 'clicked'; triggerClick(btn); return; }
                 if (++attempt < maxAttempts) { setTimeout(trySend, 200); }
@@ -584,11 +639,28 @@ class MainActivity : Activity() {
     private fun verifySentOnce(token: Int, allowRetry: Boolean) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
+        if (!::webView.isInitialized || !isMusePageUrl(webView.url)) {
+            deferShareUntilMuseReturns()
+            return
+        }
         touchShareProgress()
         val js = """
             (function() {
               var url = ${org.json.JSONObject.quote(url)};
-              var token = url.replace(/\/+$/, '').split('/').pop().split('?')[0];
+              var token = (function() {
+                try {
+                  var parsed = new URL(url);
+                  var keys = ['sn', 'mid', 'article_id', 'id'];
+                  for (var i = 0; i < keys.length; i++) {
+                    var value = parsed.searchParams.get(keys[i]) || '';
+                    if (value.length >= 8) return value;
+                  }
+                  var path = parsed.pathname.replace(/\/+$/, '').split('/').pop() || '';
+                  if (path.length >= 8) return path;
+                } catch (e) {}
+                // 无可靠长标识时使用完整 URL，不能退化成微信文章常见的单字符 /s。
+                return url;
+              })();
               function count(hay, needle) {
                 if (!needle) return 0;
                 var n = 0, i = 0;
@@ -657,8 +729,8 @@ class MainActivity : Activity() {
                         // 可能只是还没渲染出来，3 秒后再验一次再下结论
                         webView.postDelayed({ verifySentOnce(token, allowRetry = false) }, 3000)
                     } else {
-                        diagSend = "没发出(记录里没有)"
-                        failCurrentShareItem("没发出去，链接已复制，长按粘贴")
+                        // 证据不足不等于发送失败：保留条目并暂停，避免误删或连续发送。
+                        holdCurrentShareForVerification("发送结果暂时无法确认，队列已暂停，请检查 Muse 对话记录")
                     }
                 }
             }
@@ -716,9 +788,23 @@ class MainActivity : Activity() {
         webView.addJavascriptInterface(NotifyBridge(), "MuseFloatNotify")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!isMusePageUrl(url)) {
+                    deferShareUntilMuseReturns()
+                    diagSend = "登录/外部页面中，分享队列暂停"
+                    updateDiag()
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                // 页面（重新）加载完成：解除 not-sent 造成的队列暂停
+                if (!isMusePageUrl(url)) {
+                    diagSend = "登录/外部页面中，分享队列暂停"
+                    updateDiag()
+                    return
+                }
+                // Muse 页面（重新）加载完成：解除 not-sent 造成的队列暂停
                 // （输入框内容状态已随页面刷新而改变，不再怕覆盖）
                 shareQueuePaused = false
                 // 页面加载完：队列里有待发的就开始处理（React 渲染可能稍晚，填入函数内会重试）
@@ -833,17 +919,36 @@ class MainActivity : Activity() {
         private var lastCopyMs = 0L
 
         @JavascriptInterface
-        fun copyText(text: String) {
-            // 桥方法在 Binder 线程被调用，切主线程再处理（读 webView.url、写剪贴板）
+        fun copyText(text: String, requestId: String) {
+            // Binder 线程只投递任务；在主线程完成真实写入后回传成功/失败。
             runOnUiThread {
-                if (!::webView.isInitialized) return@runOnUiThread
-                if (!isMusePageUrl(webView.url)) return@runOnUiThread
+                val id = requestId.filter { it in '0'..'9' }.take(16)
+                fun reply(success: Boolean) {
+                    if (id.isNotEmpty() && ::webView.isInitialized) {
+                        val value = if (success) "true" else "false"
+                        webView.evaluateJavascript(
+                            "window.__museCopyResolve && window.__museCopyResolve('$id', $value)",
+                            null
+                        )
+                    }
+                }
+                if (!::webView.isInitialized || !isMusePageUrl(webView.url)) {
+                    reply(false)
+                    return@runOnUiThread
+                }
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastCopyMs < 500) return@runOnUiThread
-                lastCopyMs = now
-                // 写剪贴板照抄 ShareActivity 里已真机验证过的写法
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("muse-copy", text.take(100_000)))
+                if (now - lastCopyMs < 500) {
+                    reply(false)
+                    return@runOnUiThread
+                }
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("muse-copy", text.take(100_000)))
+                    lastCopyMs = now
+                    reply(true)
+                } catch (_: Exception) {
+                    reply(false)
+                }
             }
         }
     }
@@ -891,17 +996,29 @@ class MainActivity : Activity() {
                 var h = location.hostname || '';
                 return h === 'muse.ai' || h.endsWith('.muse.ai');
               }
+              var nextCopyId = 0;
+              var pendingCopies = Object.create(null);
+              window.__museCopyResolve = function(id, success) {
+                var pending = pendingCopies[String(id)];
+                if (!pending) return;
+                delete pendingCopies[String(id)];
+                if (success) pending.resolve();
+                else pending.reject(new Error('native clipboard write failed'));
+              };
+              function nativeCopy(text) {
+                return new Promise(function(resolve, reject) {
+                  var id = String(++nextCopyId);
+                  pendingCopies[id] = { resolve: resolve, reject: reject };
+                  try { bridge.copyText(String(text), id); }
+                  catch (e) { delete pendingCopies[id]; reject(e); }
+                });
+              }
               var shim = function(text) {
                 if (!isMuseHost()) {
                   return origWriteText ? origWriteText(text)
                     : Promise.reject(new Error('clipboard unavailable'));
                 }
-                try {
-                  bridge.copyText(String(text));
-                  return Promise.resolve();
-                } catch (e) {
-                  return origWriteText ? origWriteText(text) : Promise.reject(e);
-                }
+                return nativeCopy(text);
               };
               try {
                 // 以原 clipboard 对象为原型建替身：只覆写 writeText，
@@ -916,7 +1033,7 @@ class MainActivity : Activity() {
               document.addEventListener('copy', function() {
                 if (!isMuseHost()) return;
                 var sel = String(window.getSelection() || '');
-                if (sel) { try { bridge.copyText(sel); } catch (e) {} }
+                if (sel) { nativeCopy(sel).catch(function() {}); }
               }, true);
               return 'installed';
             })()
