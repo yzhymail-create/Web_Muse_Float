@@ -116,6 +116,10 @@ class ShareQueue(context: Context) {
     fun markSending(id: String) =
         synchronized(ShareQueue::class.java) { updateState(id, ShareItem.State.SENDING) }
 
+    /** 退回待发送（v1.5.1）：不在 Muse 页面时暂停本条用，不算失败，回来自动恢复。 */
+    fun markPending(id: String) =
+        synchronized(ShareQueue::class.java) { updateState(id, ShareItem.State.PENDING) }
+
     /** 发送验证通过：出队删除。 */
     fun markSent(id: String) =
         synchronized(ShareQueue::class.java) { save(all().filterNot { it.id == id }) }

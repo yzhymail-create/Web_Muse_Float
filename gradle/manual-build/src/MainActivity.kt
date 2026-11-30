@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.ViewGroup
@@ -86,7 +87,22 @@ class MainActivity : Activity() {
     private var shareReceivedCount = 0
     private var shareSentCount = 0
     private var shareFailedCount = 0
+    // 防重复（v1.5.1）：发送前查到链接已在对话里而跳过的次数
+    private var shareSkippedCount = 0
+    // 防重复检查只对每条链接的首次填入尝试做一次（重试时输入框里可能已有
+    // 本条文字，查了会误判"已发送"）；记下已查过的条目 id
+    private var dupCheckedItemId: String? = null
     private var lastShareResult = "暂无"
+    // 复制桥的主 frame 令牌：每次页面加载随机生成，只随注入 JS 发给主 frame；
+    // 桥在 Binder 线程读它比对，故 @Volatile（见 NotifyBridge 说明）
+    @Volatile
+    private var copyToken: String = java.util.UUID.randomUUID().toString()
+
+    // 当前页面 URL 缓存：桥在 Binder 线程同步做来源校验时读它，
+    // onPageFinished 与 doUpdateVisitedHistory（单页应用切页）更新，故 @Volatile
+    @Volatile
+    private var currentPageUrl: String? = null
+
     // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
     private var busyDeadlineMs = 0L
     // 看门狗（修冷读审查 🟡3）：分享链路最后一次有进展的时间 + 看门狗 Runnable 本体
@@ -224,6 +240,14 @@ class MainActivity : Activity() {
         if (currentShareItem != null) return
         if (shareQueuePaused) return
         if (!::shareQueue.isInitialized) return
+        // 页面来源限制（v1.5.1，ChatGPT 审查问题 1）：只在 muse.ai 页面执行分享任务；
+        // 登录跳转等非 Muse 页面不启动，条目留在队列里，回到 Muse 页由
+        // onPageFinished 再次调本函数自动恢复，不删任务、不算失败。
+        if (!isMusePageUrl(currentPageUrl)) {
+            diagFill = "不在 Muse 页面，等回来再发"
+            updateDiag()
+            return
+        }
         val item = shareQueue.peek(triedFailedIds) ?: return
         currentShareItem = item
         fillAttempts = 0
@@ -242,6 +266,9 @@ class MainActivity : Activity() {
     private fun failCurrentShareItem(reason: String) {
         val item = currentShareItem ?: return
         cancelShareWatchdog()
+        // 失败条目重试时重查防重复（v1.5.1 冷读 🟢4）：若其实已发送成功
+        // （验证误判），重试前查到已在对话里就跳过，不重发
+        dupCheckedItemId = null
         shareQueue.markFailed(item.id)
         triedFailedIds.add(item.id)
         currentShareItem = null
@@ -250,6 +277,22 @@ class MainActivity : Activity() {
         updateDiag()
         Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
         processShareQueue()
+    }
+
+    /**
+     * 因不在 Muse 页面而暂停当前条目（v1.5.1，ChatGPT 审查问题 1）：
+     * 条目退回 PENDING 留在队列（不算失败、不提示），回到 Muse 页后
+     * 由 onPageFinished 触发 processShareQueue 自动恢复。
+     */
+    private fun pauseCurrentItemForPage() {
+        val item = currentShareItem ?: return
+        cancelShareWatchdog()
+        // 递增尝试令牌一次性作废在途回调（v1.5.1 冷读 🟢1），不靠各入口空检查兜底
+        shareAttemptToken++
+        shareQueue.markPending(item.id)
+        currentShareItem = null
+        diagFill = "不在 Muse 页面，等回来再发"
+        updateDiag()
     }
 
     /** 分享链路有进展时调用（填入/发送/验证任一步有回调），看门狗据此判断是否卡死。 */
@@ -269,7 +312,10 @@ class MainActivity : Activity() {
             override fun run() {
                 if (currentShareItem?.id != itemId || token != shareAttemptToken) return
                 if (System.currentTimeMillis() - lastShareProgressMs >= 30_000) {
-                    failCurrentShareItem("发送超时没完成，链接已复制，长按粘贴")
+                    // 超时先查页面（v1.5.1 冷读 🟡2）：中途跳去登录页不是发送失败，
+                    // 暂停等回来，不标失败、不弹误导提示
+                    if (!isMusePageUrl(currentPageUrl)) pauseCurrentItemForPage()
+                    else failCurrentShareItem("发送超时没完成，链接已复制，长按粘贴")
                 } else {
                     webView.postDelayed(this, 10_000)
                 }
@@ -295,6 +341,74 @@ class MainActivity : Activity() {
      * 实在填不上，链接已在剪贴板里（ShareActivity 复制的），长按粘贴即可。
      */
     private fun tryFillSharedUrl(token: Int) {
+        if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        val item = currentShareItem ?: return
+        if (!::webView.isInitialized) return
+        // 页面来源限制（v1.5.1，ChatGPT 审查问题 1）：填入前再查一次，
+        // 不在 Muse 页就暂停本条等回来，不往登录页等页面填内容
+        if (!isMusePageUrl(currentPageUrl)) { pauseCurrentItemForPage(); return }
+        touchShareProgress()
+        // 防重复（v1.5.1）：每条链接首次填入尝试前，先查它是否已在当前对话里
+        // （可能已发送成功但验证误判失败、或用户已在网页版手动发过）；
+        // 已在就跳过不重发。只查首次：重试时输入框里可能已有本条文字，
+        // 查了会误判。查完（无论结果）都记下 id，后续重试不再查。
+        if (dupCheckedItemId != item.id) {
+            dupCheckedItemId = item.id
+            checkAlreadyInChat(token, item.url) { already ->
+                if (already) skipDuplicateItem() else doFillSharedUrl(token)
+            }
+            return
+        }
+        doFillSharedUrl(token)
+    }
+
+    /**
+     * 查链接是否已出现在当前对话页面里（防重复用）。
+     * 数完整 URL 在页面文本+HTML 中的出现次数，计数前先把输入框类元素
+     * 从克隆里去掉，避免把输入框里待发的文字算成"已发送"。
+     * 查不到/出错时按"不在"处理，宁可照常发送也不误跳过。
+     */
+    private fun checkAlreadyInChat(token: Int, url: String, done: (Boolean) -> Unit) {
+        val js = """
+            (function() {
+              var url = ${org.json.JSONObject.quote(url)};
+              var clone = document.body.cloneNode(true);
+              // 裸 contenteditable（空值）也可编辑，选择器不带 ="true"（冷读 🟢2）
+              clone.querySelectorAll('textarea, input, [contenteditable], [role="textbox"]')
+                .forEach(function(e) { e.remove(); });
+              var hay = (clone.textContent || '') + '\n' + (clone.innerHTML || '');
+              // URL 带 & 时 innerHTML 里是 &amp; 形式，两种都数（冷读 🟢3）
+              var esc = url.replace(/&/g, '&amp;');
+              function count(hay, needle) {
+                var n = 0, i = 0;
+                while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; }
+                return n;
+              }
+              return count(hay, url) + (esc === url ? 0 : count(hay, esc));
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            if (token != shareAttemptToken) return@evaluateJavascript // 上一条的残留回调，放弃
+            touchShareProgress()
+            val n = result?.trim('"')?.toIntOrNull() ?: 0
+            done(n > 0)
+        }
+    }
+
+    /** 防重复命中收尾：链接已在对话里，跳过发送直接出队，诊断栏留痕。 */
+    private fun skipDuplicateItem() {
+        val item = currentShareItem ?: return
+        cancelShareWatchdog()
+        shareQueue.markSent(item.id)
+        currentShareItem = null
+        shareSkippedCount++
+        lastShareResult = "已在对话里，跳过重复"
+        diagSend = "已在对话里,跳过重复"
+        updateDiag()
+        processShareQueue()
+    }
+
+    private fun doFillSharedUrl(token: Int) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
         if (!::webView.isInitialized) return
@@ -343,6 +457,11 @@ class MainActivity : Activity() {
               if (ce && !(ce.getClientRects().length > 0 && (ce.offsetWidth > 0 || ce.offsetHeight > 0))) ce = null; // 隐藏的富文本框同样不认
               if (ce) {
                 ce.setAttribute('data-muse-target', '1');
+                // 暂停恢复后重填防重复插入（v1.5.1 冷读 🟡3）：富文本是追加插入，
+                // 输入框里已有同一段文字就直接算填好，不再插第二遍
+                if ((ce.innerText || '').indexOf(text) >= 0) {
+                  return 'ce-ok|' + baseText + '|' + baseHtml;
+                }
                 ce.focus();
                 document.execCommand('insertText', false, text);
                 // 富文本编辑器（ProseMirror/Slate 等）靠 InputEvent 同步内部状态
@@ -417,7 +536,7 @@ class MainActivity : Activity() {
 
     /** 分享计数摘要：收到/成功/失败各几次 + 最近一次结果，诊断栏常驻显示。 */
     private fun shareSummary(): String =
-        "分享：收到$shareReceivedCount 成功$shareSentCount 失败$shareFailedCount / 最近：$lastShareResult"
+        "分享：收到$shareReceivedCount 成功$shareSentCount 跳过$shareSkippedCount 失败$shareFailedCount / 最近：$lastShareResult"
 
     /** 把诊断结果写进状态栏，方便用户截图/口述告诉我卡在哪一步。 */
     private fun updateDiag() {
@@ -439,6 +558,9 @@ class MainActivity : Activity() {
     private fun clickSendButton(token: Int) {
         if (currentShareItem == null) return // 已不在处理任何条目（页面重建等），别乱点
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
+        // 页面来源限制（v1.5.1）：点发送前再查一次，页面已跳走就暂停本条，
+        // 绝不在非 Muse 页面上点按钮/模拟回车
+        if (!isMusePageUrl(currentPageUrl)) { pauseCurrentItemForPage(); return }
         touchShareProgress()
         val js = """
             (function() {
@@ -584,6 +706,9 @@ class MainActivity : Activity() {
     private fun verifySentOnce(token: Int, allowRetry: Boolean) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
+        // 页面来源限制（v1.5.1 冷读 🟡2）：验证窗口约 12 秒，期间跳去登录页
+        // 不是发送失败，暂停本条等回来，不在登录页跑验证 JS 误判 lost
+        if (!isMusePageUrl(currentPageUrl)) { pauseCurrentItemForPage(); return }
         touchShareProgress()
         val js = """
             (function() {
@@ -612,7 +737,10 @@ class MainActivity : Activity() {
               }
               var textCount = count(document.body.innerText || '', token);
               var htmlCount = count(document.body.innerHTML || '', url);
-              var grew = textCount > $baseTextCount || htmlCount > $baseHtmlCount;
+              // token 太短（如日期、article）时正文计数噪声大，只认完整 URL 的 html 计数
+              // （v1.5.1，ChatGPT 审查问题 2 的真弱点小修）
+              var grew = htmlCount > $baseHtmlCount ||
+                         (token.length >= 6 && textCount > $baseTextCount);
               if (inputEmpty && grew) return 'sent';
               if (!inputEmpty) return 'not-sent';
               return 'lost';
@@ -718,6 +846,10 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                // 先更新当前 URL 缓存再处理队列（v1.5.1 冷读 🟡1）：processShareQueue
+                // 的页面检查读这个缓存，若在它之后才更新，回到 Muse 页时可能读到
+                // 旧的登录页 URL 而误判暂停，之后又没人再触发队列。
+                currentPageUrl = url
                 // 页面（重新）加载完成：解除 not-sent 造成的队列暂停
                 // （输入框内容状态已随页面刷新而改变，不再怕覆盖）
                 shareQueuePaused = false
@@ -725,6 +857,17 @@ class MainActivity : Activity() {
                 processShareQueue()
                 // 注入复制接管 JS（只对 muse.ai 页面，见 injectCopyHook）
                 injectCopyHook(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                // 单页应用站内切页不走 onPageFinished，这里跟上当前 URL，
+                // 供复制桥的来源校验读缓存（见 NotifyBridge）
+                currentPageUrl = url
+                // 回到 Muse 页时恢复队列（v1.5.1 冷读 🟡1）：返回键走 bfcache 等
+                // 路径不保证触发 onPageFinished；processShareQueue 自带防重入，
+                // 重复调用无副作用。
+                if (isMusePageUrl(url)) processShareQueue()
             }
 
             override fun onRenderProcessGone(
@@ -748,6 +891,8 @@ class MainActivity : Activity() {
                     // （removeCallbacksAndMessages 是 Handler 的方法、View 上没有，
                     //  曾误加一行导致编译失败，冷读审查 🔴1 已删）
                     shareAttemptToken++
+                    // 崩溃重建后同一条目重试要重查防重复（v1.5.1 冷读 🟢5）
+                    dupCheckedItemId = null
                     val parent = view.parent as? ViewGroup
                     val params = view.layoutParams
                     parent?.removeView(view)
@@ -822,28 +967,40 @@ class MainActivity : Activity() {
      * 网页→原生的桥（与通知功能共用同一个桥对象，见工程技术描述 §3.3）。
      * 本版只提供 copyText（复制修复）；通知的 onNewMessage 后续加在这里。
      *
-     * 安全边界三件套（桥对 WebView 内任何页面/iframe 都可见）：
-     * 1. 来源校验：当前页面必须是 muse.ai（口径同麦克风校验 isMusePageUrl），
-     *    不是就丢弃——聊天里点开的外部网页也能看到桥，不能让它往剪贴板塞东西；
-     * 2. 文本截断：最多写 100_000 字符；
-     * 3. 限流：两次写入至少间隔 0.5 秒。
-     * 方法返回 void，不向页面返回任何数据，页面无法通过桥探测原生状态。
+     * 安全边界（桥对 WebView 内任何 frame 都可见，含页面内嵌的跨域 iframe）：
+     * 1. 主 frame 令牌：copyToken 每次页面加载随机生成，只随注入 JS 发给主 frame
+     *    （evaluateJavascript 只在主 frame 执行）；跨域 iframe 拿不到令牌
+     *    （同源策略隔离），同源 iframe 与主页面同信任域、可接受（冷读审查 🔴1）；
+     * 2. 来源校验：当前页面 URL 必须是 muse.ai（口径同麦克风校验 isMusePageUrl）；
+     * 3. 文本截断：最多写 100_000 字符（JS 侧先截、原生侧再截）；
+     * 4. 限流：两次写入至少间隔 150ms。
+     * 校验同步做并返回 Boolean：页面据返回值走自己的成功/失败提示，不再假成功
+     * （冷读审查 🟡2）。不向页面返回任何其他数据。
      */
     inner class NotifyBridge {
+        @Volatile
         private var lastCopyMs = 0L
 
         @JavascriptInterface
-        fun copyText(text: String) {
-            // 桥方法在 Binder 线程被调用，切主线程再处理（读 webView.url、写剪贴板）
-            runOnUiThread {
-                if (!::webView.isInitialized) return@runOnUiThread
-                if (!isMusePageUrl(webView.url)) return@runOnUiThread
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastCopyMs < 500) return@runOnUiThread
-                lastCopyMs = now
-                // 写剪贴板照抄 ShareActivity 里已真机验证过的写法
+        fun copyText(text: String?, token: String?): Boolean {
+            // 同步校验（Binder 线程）：任一不过返回 false
+            if (text.isNullOrEmpty()) return false
+            if (token == null || token != copyToken) return false
+            if (!isMusePageUrl(currentPageUrl)) return false
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastCopyMs < 150) return false
+            lastCopyMs = now
+            val toWrite = text.take(100_000)
+            // 同步写入并返回真实结果（v1.5.1，ChatGPT 审查问题 3）：此前切主线程
+            // 异步写、提前 return true，写入真失败时网页会假成功。ClipboardManager
+            // 是系统服务调用，Binder 线程可直接调；失败返回 false 让页面走失败提示。
+            return try {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("muse-copy", text.take(100_000)))
+                cm.setPrimaryClip(ClipData.newPlainText("muse-copy", toWrite))
+                true
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "copyText write failed", e)
+                false
             }
         }
     }
@@ -859,7 +1016,7 @@ class MainActivity : Activity() {
             return false
         }
         val host = uri.host?.lowercase() ?: return false
-        return uri.scheme.equals("https", true) &&
+        return "https".equals(uri.scheme, true) &&
             (host == "muse.ai" || host.endsWith(".muse.ai")) &&
             (uri.port == -1 || uri.port == 443) &&
             uri.userInfo == null
@@ -868,22 +1025,27 @@ class MainActivity : Activity() {
     /**
      * 注入复制接管 JS（复制修复，见复制失败分析 §3.2）：
      * 安卓 WebView 对 navigator.clipboard.writeText 支持不完整、点了会静默失败，
-     * 所以在页面里接管 writeText，把文本转给原生桥写系统剪贴板，再返回成功
-     * 让页面以为复制成功；另挂 copy 事件兜底（页面走 execCommand('copy') 时，
-     * 选区文本就是要复制的内容）。
+     * 所以在页面里接管 writeText，把文本转给原生桥写系统剪贴板；另挂 copy
+     * 事件兜底（页面走 execCommand('copy') 时，选区文本就是要复制的内容）。
      *
      * 只对 muse.ai 页面注入：外部页面不注入，免得接管了它的复制、又被原生
      * 来源校验丢弃，反把人家的复制弄坏。JS 侧再查一遍 hostname，双保险。
      * 幂等：JS 首行检查 window.__museCopyInstalled，重载/重建后重复注入无副作用。
+     * 令牌每次页面加载轮换，只发给主 frame（见 NotifyBridge 说明）。
      */
     private fun injectCopyHook(url: String?) {
         if (!isMusePageUrl(url)) return
+        val token = java.util.UUID.randomUUID().toString()
+        copyToken = token
         val js = """
             (function() {
+              // 令牌先更新再查幂等：同窗二次注入（bfcache 恢复/重复回调）时 shim 已装好，
+              // 但原生侧令牌已轮换，必须把新令牌递给已装的 shim（复审 🟡1）
+              window.__museCopyToken = '$token';
               if (window.__museCopyInstalled) return 'installed';
-              window.__museCopyInstalled = true;
               var bridge = window.MuseFloatNotify;
               if (!bridge || typeof bridge.copyText !== 'function') return 'no-bridge';
+              window.__museCopyInstalled = true;
               var origClipboard = navigator.clipboard || null;
               var origWriteText = (origClipboard && typeof origClipboard.writeText === 'function')
                 ? origClipboard.writeText.bind(origClipboard) : null;
@@ -896,33 +1058,44 @@ class MainActivity : Activity() {
                   return origWriteText ? origWriteText(text)
                     : Promise.reject(new Error('clipboard unavailable'));
                 }
-                try {
-                  bridge.copyText(String(text));
-                  return Promise.resolve();
-                } catch (e) {
-                  return origWriteText ? origWriteText(text) : Promise.reject(e);
-                }
+                var ok = false;
+                try { ok = bridge.copyText(String(text).slice(0, 100000), window.__museCopyToken); }
+                catch (e) { ok = false; }
+                if (ok) return Promise.resolve();
+                return origWriteText ? origWriteText(text)
+                  : Promise.reject(new Error('copy rejected'));
               };
               try {
-                // 以原 clipboard 对象为原型建替身：只覆写 writeText，
-                // read/write/readText 等其他方法仍走原对象，不把页面弄坏
-                var shimClipboard = origClipboard ? Object.create(origClipboard) : {};
-                shimClipboard.writeText = shim;
-                Object.defineProperty(navigator, 'clipboard', {
-                  value: shimClipboard,
-                  configurable: true
-                });
+                if (origClipboard) {
+                  // 直接在原 clipboard 对象上覆写 writeText：换成替身对象会让
+                  // read/write/readText 过不了原生 brand check 抛 Illegal
+                  // invocation（冷读审查 🟡1 实测）
+                  Object.defineProperty(origClipboard, 'writeText', {
+                    value: shim, configurable: true, writable: true
+                  });
+                } else {
+                  Object.defineProperty(navigator, 'clipboard', {
+                    value: { writeText: shim }, configurable: true
+                  });
+                }
               } catch (e) { /* 定义失败则只靠下面的 copy 事件兜底 */ }
+              // 兜底：页面走 execCommand('copy') 时 copy 事件里能拿到选区文本。
+              // 已知边界：若页面在自有 copy 监听里 setData 自定义文本（与选区不同），
+              // 我方原生写入可能后到并覆盖页面数据；聊天复制按钮此写法概率低（冷读 🟢5）
               document.addEventListener('copy', function() {
                 if (!isMuseHost()) return;
                 var sel = String(window.getSelection() || '');
-                if (sel) { try { bridge.copyText(sel); } catch (e) {} }
+                if (sel) {
+                  try { bridge.copyText(sel.slice(0, 100000), window.__museCopyToken); } catch (e) {}
+                }
               }, true);
               return 'installed';
             })()
         """.trimIndent()
-        // 结果不处理：注入装不上也不影响页面本身（页面自己的复制该怎样还怎样）
-        webView.evaluateJavascript(js) { }
+        webView.evaluateJavascript(js) { result ->
+            // 装不上时留个日志，真机排查能分清是没装上还是页面没走 writeText（冷读 🟢3）
+            Log.i("MuseFloat", "copy hook inject: $result")
+        }
     }
 
     /**
