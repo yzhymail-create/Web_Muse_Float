@@ -43,8 +43,13 @@ class ShareActivity : Activity() {
         // 存进待发送队列：MainActivity 加载完页面后逐条自动发送，进程被杀也不丢。
         // 先把旧版单条遗留链接迁进队列（只迁一次），再加新链接。
         ShareQueue.migrateLegacyIfNeeded(this)
+        // 每一次分享都要有明确反馈，绝不静默：收到就先提示，结果（已发送/失败原因）
+        // 由 MainActivity 发送后 Toast + 诊断栏计数常驻显示
         when (ShareQueue(this).add(url)) {
-            ShareQueue.AddResult.ADDED -> {}
+            ShareQueue.AddResult.ADDED ->
+                Toast.makeText(this, "已收到，正在处理", Toast.LENGTH_SHORT).show()
+            ShareQueue.AddResult.RETRY ->
+                Toast.makeText(this, "上次没发出去，已重新排队发送", Toast.LENGTH_SHORT).show()
             ShareQueue.AddResult.DUPLICATE ->
                 Toast.makeText(this, "这条已经在待发送队列里了", Toast.LENGTH_SHORT).show()
             ShareQueue.AddResult.FULL ->
