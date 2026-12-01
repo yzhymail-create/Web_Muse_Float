@@ -1290,6 +1290,12 @@ class MainActivity : AppCompatActivity() {
             var lastSeenEl = null;
             // 流式稳定性待复查表：元素 -> 上次见到的文本长度（冷读 🟡3）
             var pendingLens = [];
+            // 文本级稳定性：哈希 -> 长度（页面重渲染换元素时不重置，2026-12-01）
+            var pendingTexts = {};
+            // 上次扫描结果（探活诊断带出，定位卡在哪一步）
+            var lastScanInfo = '无';
+            // 防抖最长等待起点（活跃对话里防抖被一直重置会饿死判定）
+            var firstMutAt = 0;
 
             function hashOf(s) {
             var h = 5381;
@@ -1404,7 +1410,7 @@ class MainActivity : AppCompatActivity() {
             }
             }
             }
-            return '含标记' + contain + ' 开头' + startInner + ' 输入区' + inInput + ' 样本:' + sample;
+            return '含标记' + contain + ' 开头' + startInner + ' 输入区' + inInput + ' 样本:' + sample + ' 上次扫描:' + lastScanInfo;
             }
 
             function scan(silent, roots) {
@@ -1423,6 +1429,7 @@ class MainActivity : AppCompatActivity() {
             if (silent || !baselineDone || Date.now() < baselineUntil) continue;
             try { bridge.onProbeAck(diagnose(), window.__museCopyToken); } catch (e) {}
             }
+            if (Object.keys(pendingTexts).length > 50) pendingTexts = {};
             var blocks = findMarkerBlocks(roots, MARKER);
             var fresh = [];
             for (var i = 0; i < blocks.length; i++) {
@@ -1432,26 +1439,34 @@ class MainActivity : AppCompatActivity() {
             if (seen[hashOf(b.text)]) continue;
             fresh.push(b);
             }
-            if (!fresh.length) return;
+            lastScanInfo = '块' + blocks.length + ' 新' + fresh.length + ' [' + fresh.map(function(x) { return x.text.slice(0, 12); }).join('/') + ']';
+            if (!fresh.length) { lastScanInfo += ' 无新'; return; }
             // 基线期（注入后 5 秒内或切对话静默重扫）：只记录不上报（冷读 🔴1①）
             if (silent ||!baselineDone || Date.now() < baselineUntil) {
             for (var s = 0; s < fresh.length; s++) markSeen(fresh[s]);
+            lastScanInfo += ' 基线记seen';
             return;
             }
-            // 单次新增带标记块 >3 个视为整表/批量渲染（冷读 🔴1②）：只记 seen 不上报，
-            // 真新消息一次只来一条。
-            if (fresh.length > 3) {
-            for (var m = 0; m < fresh.length; m++) markSeen(fresh[m]);
-            return;
+            // 历史块先记 seen（向上懒加载/虚拟列表重挂载的旧消息），不计入批量守卫
+            var cand = [];
+            for (var h = 0; h < fresh.length; h++) {
+            if (isHistoryBlock(fresh[h].el)) markSeen(fresh[h]);
+            else cand.push(fresh[h]);
+            }
+            // 批量守卫（冷读 🔴1②，2026-12-01 修）：候选 >3 视为批量渲染，
+            // 但保留最新一条继续判定——原整批吞掉，长对话里旧消息重挂载
+            // 会把真新消息一起吞掉（真机第五次测试疑似此因）
+            if (cand.length > 3) {
+            for (var m = 0; m < cand.length - 1; m++) markSeen(cand[m]);
+            cand = cand.slice(cand.length - 1);
+            lastScanInfo += ' 批量留最新';
             }
             var needRecheck = false;
-            for (var n = 0; n < fresh.length; n++) {
-            var block = fresh[n];
-            // 向上懒加载的历史消息：只记 seen 不上报（冷读 🔴1③）
-            if (isHistoryBlock(block.el)) { markSeen(block); continue;}
-            // 流式稳定性（冷读 🟡3）：同一元素文本长度连续两次 scan 没变才上报，
-            // 避开半截文本先报、全文再报一次。页面“生成中”信号（停止按钮等）
-            // 要真机 DOM 才能定锚，本轮不做，先用长度复查兜底。
+            for (var n = 0; n < cand.length; n++) {
+            var block = cand[n];
+            // 流式稳定性（冷读 🟡3，2026-12-01 修）：同元素长度不变，或同文本
+            // （哈希+长度）在两次 scan 都出现（页面重渲染换元素时不重置），
+            // 避开半截文本先报、全文再报一次，也防元素 churn 永不稳定。
             var stable = false;
             for (var p = 0; p < pendingLens.length; p++) {
             if (pendingLens[p].el === block.el) {
@@ -1460,12 +1475,17 @@ class MainActivity : AppCompatActivity() {
             break;
             }
             }
+            var th = hashOf(block.text);
+            if (!stable && pendingTexts[th] === block.text.length) stable = true;
             if (stable) {
             markSeen(block);
             report(block);
+            lastScanInfo += ' 已上报';
             } else {
             if (p === pendingLens.length) pendingLens.push({ el: block.el, len: block.text.length});
+            pendingTexts[th] = block.text.length;
             needRecheck = true;
+            lastScanInfo += ' 待稳定';
             }
             }
             // 有待稳定的块时主动安排一次复查（文本停住后不会再有 mutation 触发 scan）
@@ -1506,8 +1526,12 @@ class MainActivity : AppCompatActivity() {
             // 判定扫全页（2026-12-01 修）：只扫最后一批 mutation 的 roots 会漏掉
             // 消息节点（防抖期间 roots 被后续无关变动覆盖），全页扫靠 textContent
             // 预筛扛得住；roots 参数保留不用
+            // 防抖最长等待 10 秒（2026-12-01 修）：活跃对话里 mutation 不断会把
+            // 3 秒防抖一直重置、判定饿死；从第一次变动起最多等 10 秒强制判定
+            if (!firstMutAt) firstMutAt = Date.now();
             if (scanTimer) clearTimeout(scanTimer);
-            scanTimer = setTimeout(function() { if (document.body) scan(false, [document.body]); }, 3000);
+            var wait = Math.min(3000, Math.max(0, 10000 - (Date.now() - firstMutAt)));
+            scanTimer = setTimeout(function() { firstMutAt = 0; if (document.body) scan(false, [document.body]); }, wait);
             }
 
             var observer = new MutationObserver(function(mutations) {
