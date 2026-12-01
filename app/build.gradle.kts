@@ -12,8 +12,8 @@ android {
         // 最低 Android 8.0：悬浮窗 TYPE_APPLICATION_OVERLAY 需要 API 26+
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.5.2"
+        versionCode = 10
+        versionName = "1.5.4"
     }
 
     buildTypes {
