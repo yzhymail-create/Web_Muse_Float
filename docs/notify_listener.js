@@ -25,6 +25,8 @@ var lastSeenEl = null;
 var pendingLens = [];
 // 文本级稳定性：哈希 -> 长度（页面重渲染换元素时不重置，2026-12-01）
 var pendingTexts = {};
+// 桥拒绝重试计数：哈希 -> 次数（超 5 次放弃，防无限复查）
+var retryCounts = {};
 // 上次扫描结果（探活诊断带出，定位卡在哪一步）
 var lastScanInfo = '无';
 // 防抖最长等待起点（活跃对话里防抖被一直重置会饿死判定）
@@ -117,10 +119,12 @@ return (lastSeenEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDIN
 
 function report(block) {
 var snippet = block.text.slice(MARKER.length).replace(/\s+/g, ' ').trim().slice(0, 200);
-if (!snippet) return;
+if (!snippet) return false;
 // 令牌从 window 全局动态读（冷读 🟢6，记录在案）：主 frame 内页面自身脚本
 // 也能读到并伪造监控通知，属已接受风险——令牌防的是跨域 iframe，不是页面本身。
-try { bridge.onMonitorMessage(snippet, window.__museCopyToken);} catch (e) {}
+// 返回原生侧是否接受（2026-12-01 外部审查）：桥拒绝（令牌/来源/限流）时
+// 不记 seen，留待复查重试，不再一报就永久吞掉
+try { return bridge.onMonitorMessage(snippet, window.__museCopyToken) === true; } catch (e) { return false; }
 }
 
 function diagnose() {
@@ -208,9 +212,15 @@ break;
 var th = hashOf(block.text);
 if (!stable && pendingTexts[th] === block.text.length) stable = true;
 if (stable) {
+if (report(block)) {
 markSeen(block);
-report(block);
+delete retryCounts[th];
 lastScanInfo += ' 已上报';
+} else {
+retryCounts[th] = (retryCounts[th] || 0) + 1;
+if (retryCounts[th] > 5) { markSeen(block); lastScanInfo += ' 桥拒绝放弃'; }
+else { needRecheck = true; lastScanInfo += ' 桥拒绝待重试'; }
+}
 } else {
 if (p === pendingLens.length) pendingLens.push({ el: block.el, len: block.text.length});
 pendingTexts[th] = block.text.length;
@@ -269,8 +279,14 @@ if (mut.type === 'characterData') {
 if (mut.target.parentElement) roots.push(mut.target.parentElement);
 } else {
 for (var j = 0; j < mut.addedNodes.length; j++) {
-if (mut.addedNodes[j].nodeType === 1) roots.push(mut.addedNodes[j]);
+var an = mut.addedNodes[j];
+// 文本节点也要触发扫描（2026-12-01 外部审查）：页面用文本节点插入/
+// 替换文字时只认元素节点会漏扫，文本节点取父元素
+if (an.nodeType === 1) roots.push(an);
+else if (an.nodeType === 3 && an.parentElement) roots.push(an.parentElement);
 }
+// 节点删除/替换也可能改变消息文本，父容器一并触发
+if (mut.removedNodes.length && mut.target.nodeType === 1) roots.push(mut.target);
 }
 }
 if (roots.length) scheduleScan(roots);
