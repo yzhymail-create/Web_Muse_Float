@@ -124,6 +124,9 @@ class MainActivity : AppCompatActivity() {
     private var lastNotifyMs = 0L
     private var lastNotifyTimeText = "暂无"
     private var lastChatSendFailText = ""
+    // JS 扫描心跳（onScanReport）：最近一次扫描结果与时间，诊断栏显示
+    private var lastScanReportText = ""
+    private var lastScanReportTimeText = ""
 
     // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
     private var busyDeadlineMs = 0L
@@ -1128,6 +1131,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
+         * 扫描心跳（2026-12-01）：JS 每次扫描后把 lastScanInfo 报过来，
+         * 诊断栏显示最近一次扫描时间和结果——截图即可判断 JS 是否活着。
+         */
+        @JavascriptInterface
+        fun onScanReport(info: String?) {
+            try {
+                val text = (info ?: "").take(120)
+                runOnUiThread {
+                    lastScanReportText = text
+                    lastScanReportTimeText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())
+                    updateDiag()
+                }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "onScanReport failed", e)
+            }
+        }
+
+        /**
          * 探活应答入口（§5.7）：JS 发现【Float探活】消息时调这里，原生侧不弹通知，
          * 只往对话发一条应答（带 JS 扫描诊断），让助手侧确认 Float 活着且监听在工作。
          * 安全边界同 onMonitorMessage：主 frame 令牌 + 来源校验 + 限流 + 文本截断。
@@ -1451,11 +1472,15 @@ class MainActivity : AppCompatActivity() {
             fresh.push(b);
             }
             lastScanInfo = '块' + blocks.length + ' 新' + fresh.length + ' [' + fresh.map(function(x) { return x.text.slice(0, 12); }).join('/') + ']';
-            if (!fresh.length) { lastScanInfo += ' 无新'; return; }
+            // 扫描心跳（2026-12-01）：每次扫描把结果报给原生诊断栏，
+            // 不依赖探活往返就能从截图看出 JS 活没活、扫到什么
+            function reportScan() { try { bridge.onScanReport(lastScanInfo); } catch (e) {} }
+            if (!fresh.length) { lastScanInfo += ' 无新'; reportScan(); return; }
             // 基线期（注入后 5 秒内或切对话静默重扫）：只记录不上报（冷读 🔴1①）
             if (silent ||!baselineDone || Date.now() < baselineUntil) {
             for (var s = 0; s < fresh.length; s++) markSeen(fresh[s]);
             lastScanInfo += ' 基线记seen';
+            reportScan();
             return;
             }
             // 历史块先记 seen（向上懒加载/虚拟列表重挂载的旧消息），不计入批量守卫
@@ -1505,6 +1530,7 @@ class MainActivity : AppCompatActivity() {
             lastScanInfo += ' 待稳定';
             }
             }
+            reportScan();
             // 有待稳定的块时主动安排一次复查（文本停住后不会再有 mutation 触发 scan）
             if (needRecheck) {
             if (recheckTimer) clearTimeout(recheckTimer);
@@ -1875,7 +1901,8 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             "渠道?"
         }
-        return "通知:$installed $chText 弹${notifyCount}次$merge 最近$lastNotifyTimeText$fail"
+        val scan = if (lastScanReportText.isNotEmpty()) " 扫描$lastScanReportTimeText $lastScanReportText" else " 扫描无"
+        return "通知:$installed $chText 弹${notifyCount}次$merge 最近$lastNotifyTimeText$fail$scan"
     }
 
     /**

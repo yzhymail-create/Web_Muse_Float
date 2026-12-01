@@ -174,11 +174,15 @@ if (seen[hashOf(b.text)]) continue;
 fresh.push(b);
 }
 lastScanInfo = '块' + blocks.length + ' 新' + fresh.length + ' [' + fresh.map(function(x) { return x.text.slice(0, 12); }).join('/') + ']';
-if (!fresh.length) { lastScanInfo += ' 无新'; return; }
+// 扫描心跳（2026-12-01）：每次扫描把结果报给原生诊断栏，
+// 不依赖探活往返就能从截图看出 JS 活没活、扫到什么
+function reportScan() { try { bridge.onScanReport(lastScanInfo); } catch (e) {} }
+if (!fresh.length) { lastScanInfo += ' 无新'; reportScan(); return; }
 // 基线期（注入后 5 秒内或切对话静默重扫）：只记录不上报（冷读 🔴1①）
 if (silent ||!baselineDone || Date.now() < baselineUntil) {
 for (var s = 0; s < fresh.length; s++) markSeen(fresh[s]);
 lastScanInfo += ' 基线记seen';
+reportScan();
 return;
 }
 // 历史块先记 seen（向上懒加载/虚拟列表重挂载的旧消息），不计入批量守卫
@@ -228,6 +232,7 @@ needRecheck = true;
 lastScanInfo += ' 待稳定';
 }
 }
+reportScan();
 // 有待稳定的块时主动安排一次复查（文本停住后不会再有 mutation 触发 scan）
 if (needRecheck) {
 if (recheckTimer) clearTimeout(recheckTimer);
