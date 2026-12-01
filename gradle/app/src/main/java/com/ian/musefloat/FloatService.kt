@@ -96,8 +96,42 @@ class FloatService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 开机恢复（§5.8，冷读 🟡3）：悬浮窗已挂上后试拉页面（有可见悬浮窗时
+        // 部分机型 BAL 豁免）；再发一条可点通知兜底——点按拉起是豁免路径，
+        // 页面被拦时用户点一下即恢复监听
+        if (intent?.getBooleanExtra("boot_restore", false) == true) {
+            restorePageAfterBoot()
+        }
         // 被系统杀掉后尽量拉起来（START_STICKY：系统会在资源允许时重建服务）
         return START_STICKY
+    }
+
+    private fun restorePageAfterBoot() {
+        try {
+            val act = Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(act)
+        } catch (e: Exception) {
+            android.util.Log.w("MuseFloat", "boot restore activity failed", e)
+        }
+        try {
+            val pi = PendingIntent.getActivity(
+                this, 0,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Muse Float 已恢复保活")
+                .setContentText("点按打开，恢复监控监听")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            getSystemService(NotificationManager::class.java).notify(2, n)
+        } catch (e: Exception) {
+            android.util.Log.w("MuseFloat", "boot restore notify failed", e)
+        }
     }
 
     override fun onDestroy() {

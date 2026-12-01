@@ -123,6 +123,7 @@ class MainActivity : AppCompatActivity() {
     private var notifyMergeCount = 0
     private var lastNotifyMs = 0L
     private var lastNotifyTimeText = "暂无"
+    private var lastChatSendFailText = ""
 
     // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
     private var busyDeadlineMs = 0L
@@ -191,6 +192,8 @@ class MainActivity : AppCompatActivity() {
 
         setupWebView()
         webView.loadUrl(MUSE_URL)
+        // 保活解绑（2026-12-01 用户定）：打开 Float 就自动保活，不再绑在悬浮窗按钮上
+        startKeepaliveIfNeeded()
 
         // 分享队列：先迁旧版遗留链接，再把上次卡在“发送中”的退回待发送。
         // 这里不直接开始填入——页面还没加载好，填入重试会白烧；
@@ -1058,6 +1061,7 @@ class MainActivity : AppCompatActivity() {
         // Binder 线程用 @Volatile 时间戳比对，超限直接 return，照 copyText 写法
         @Volatile
         private var lastMonitorMs = 0L
+        private var lastProbeMs = 0L
 
         @JavascriptInterface
         fun copyText(text: String?, token: String?): Boolean {
@@ -1113,6 +1117,33 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { handleMonitorMessage(text) }
             } catch (e: Exception) {
                 Log.w("MuseFloat", "onMonitorMessage failed", e)
+            }
+        }
+
+        /**
+         * 探活应答入口（§5.7）：JS 发现【Float探活】消息时调这里，原生侧不弹通知，
+         * 只往对话发一条应答（带 JS 扫描诊断），让助手侧确认 Float 活着且监听在工作。
+         * 安全边界同 onMonitorMessage：主 frame 令牌 + 来源校验 + 限流 + 文本截断。
+         */
+        @JavascriptInterface
+        fun onProbeAck(diag: String?, token: String?) {
+            try {
+                if (token == null || token != copyToken) return
+                if (!isMusePageUrl(currentPageUrl)) return
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastProbeMs < 1000) return
+                lastProbeMs = now
+                val text = (diag ?: "").replace(Regex("\\s+"), " ").trim().take(300)
+                runOnUiThread {
+                    val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+                        .format(java.util.Date())
+                    sendChatText(
+                        "【Float回执】探活应答（$time）" +
+                            if (text.isNotEmpty()) " 诊断：$text" else ""
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "onProbeAck failed", e)
             }
         }
     }
@@ -1241,6 +1272,8 @@ class MainActivity : AppCompatActivity() {
             window.__museNotifyInstalled = true;
 
             var MARKER = '【监控提醒】';
+            var PROBE = '【Float探活】';
+            var probeAcked = [];
             // 已见过的带标记消息哈希：基线（注入时页面上已有的）+ 本会话已上报的，
             // 都记在这里，只对之后新出现的上报（自查 🔴3：切对话/历史加载不误弹）
             // 记录在案（冷读 🟢7）：seen 无界增长，只记带标记消息的哈希、量级小；
@@ -1249,7 +1282,7 @@ class MainActivity : AppCompatActivity() {
             var baselineDone = false;
             // 基线窗口（冷读 🔴1①）：注入后 5 秒内只记录不上报，慢渲染迟到的历史消息不误弹
             var baselineUntil = Date.now() + 5000;
-            var lastHref = location.href;
+            var lastPath = location.pathname;
             var scanTimer = null;
             var baselineTimer = null;
             var recheckTimer = null;
@@ -1257,6 +1290,12 @@ class MainActivity : AppCompatActivity() {
             var lastSeenEl = null;
             // 流式稳定性待复查表：元素 -> 上次见到的文本长度（冷读 🟡3）
             var pendingLens = [];
+            // 文本级稳定性：哈希 -> 长度（页面重渲染换元素时不重置，2026-12-01）
+            var pendingTexts = {};
+            // 上次扫描结果（探活诊断带出，定位卡在哪一步）
+            var lastScanInfo = '无';
+            // 防抖最长等待起点（活跃对话里防抖被一直重置会饿死判定）
+            var firstMutAt = 0;
 
             function hashOf(s) {
             var h = 5381;
@@ -1270,32 +1309,38 @@ class MainActivity : AppCompatActivity() {
             // 普通回复中间某段以标记开头（如讨论本功能时贴示例）也会命中。
             // 收紧到消息级要先在真机上拿到消息容器的结构特征定锚，待真机 DOM 后再改，
             // 不要当成已修。
-            // 性能（冷读 🟡5）：只扫传入的 roots 子树（MutationObserver 的 addedNodes），
-            // 不再全量 querySelectorAll('*')；预筛用 textContent（不触发布局），
-            // 命中候选才读 innerText。
-            function findMarkerBlocks(roots) {
+            // 性能：判定已改为全页扫（2026-12-01，roots 覆盖会漏节点，见 scheduleScan），
+            // 本函数按传入 roots 扫（判定/复查都传 document.body）；预筛用 textContent
+            // （不触发布局），命中候选才读 innerText。长对话全页扫的开销记录在案（冷读 🟡3），
+            // 优化（累积 roots 去重）留下一轮，本轮先保不漏。
+            function findMarkerBlocks(roots, marker) {
             var out = [];
             function consider(el) {
             var tag = el.tagName;
             if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA' || tag === 'INPUT') return;
             // 输入区里的文字不算消息（用户自己打的标记不弹）；
             // 裸 contenteditable（空值）也可编辑，选择器不带 ="true"（冷读 🟡1 部分，
-            // 与 v1.5.1 冷读 🟢2 同一教训）
-            if (el.closest && el.closest('textarea, [contenteditable], form')) return;
+            // 与 v1.5.1 冷读 🟢2 同一教训）。
+            // 2026-12-01 放宽：去掉 form——消息列表若在 form 里会被整片挡掉，
+            // 输入区靠 textarea/[contenteditable] 已够
+            if (el.closest && el.closest('textarea, [contenteditable]')) return;
             // 能识别出是用户消息的跳过。现状（冷读 🟡1 部分）：data-role/data-author
             // 是猜测属性，muse.ai 真实 DOM 未验证过，识别不出时靠标记约定
             // （只有助手发标记）；真实判别特征待真机 DOM 定锚，本轮不动。
             if (el.closest && el.closest('[data-role="user"], [data-author="user"]')) return;
-            // 预筛：textContent 不以标记开头直接跳过，不读 innerText
-            if ((el.textContent || '').trim().indexOf(MARKER)!== 0) return;
+            // 预筛（2026-12-01 放宽）：textContent 含标记才读 innerText——原要求
+            // textContent 以标记开头，气泡里若有隐藏标签/头像文字在前会被误杀；
+            // 含标记 + innerText 以标记开头（innerText 不含隐藏元素）双条件
+            if ((el.textContent || '').indexOf(marker) < 0) return;
             var t = (el.innerText || '').trim();
-            if (t.indexOf(MARKER)!== 0) return;
-            // 只留最深的：子元素也以标记开头时，父元素不算（预筛同样先用 textContent）
+            if (t.indexOf(marker)!== 0) return;
+            // 只留最深的（2026-12-01 改）：子元素带全文时父元素才不算——原文被
+            // 拆成多个 span 时没有任何子元素带全文，父元素保留（原规则只要子元素
+            // 以标记开头就跳过父元素，拆段时只剩标记段、被长度门槛挡掉，永不报）
             var deeper = false;
             var kids = el.querySelectorAll('*');
             for (var j = 0; j < kids.length; j++) {
-            if ((kids[j].textContent || '').trim().indexOf(MARKER)!== 0) continue;
-            if ((kids[j].innerText || '').trim().indexOf(MARKER) === 0) { deeper = true; break;}
+            if ((kids[j].innerText || '').trim() === t) { deeper = true; break;}
             }
             if (!deeper) out.push({ el: el, text: t});
             }
@@ -1306,6 +1351,15 @@ class MainActivity : AppCompatActivity() {
             var all = root.querySelectorAll('*');
             for (var i = 0; i < all.length; i++) consider(all[i]);
             }
+            // 包含过滤（冷读 🟡1）：祖先块与后代块同时入选时丢祖先，防同一条提醒
+            // 重复上报、短对话触发 >3 批量守卫整批吞掉；后代文本不够长（拆 span
+            // 时只有标记段、过不了长度门槛）时保留祖先，拆段修复不受影响
+            out = out.filter(function(b) {
+            for (var k = 0; k < out.length; k++) {
+            if (out[k]!== b && b.el.contains(out[k].el) && out[k].text.length > marker.length + 2) return false;
+            }
+            return true;
+            });
             return out;
             }
 
@@ -1337,8 +1391,46 @@ class MainActivity : AppCompatActivity() {
             try { bridge.onMonitorMessage(snippet, window.__museCopyToken);} catch (e) {}
             }
 
+            function diagnose() {
+            var all = document.querySelectorAll('*');
+            var contain = 0, startInner = 0, inInput = 0, sample = '';
+            for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            if ((el.textContent || '').indexOf(MARKER) < 0) continue;
+            contain++;
+            if (el.closest && el.closest('textarea, [contenteditable]')) { inInput++; continue; }
+            var it = (el.innerText || '').trim();
+            if (it.indexOf(MARKER) === 0) {
+            startInner++;
+            if (!sample) {
+            var chain = [];
+            var n = el;
+            for (var d = 0; d < 6 && n; d++) { chain.push(n.tagName); n = n.parentElement; }
+            sample = chain.join('>') + '|' + it.slice(0, 40);
+            }
+            }
+            }
+            return '含标记' + contain + ' 开头' + startInner + ' 输入区' + inInput + ' 样本:' + sample + ' 上次扫描:' + lastScanInfo;
+            }
+
             function scan(silent, roots) {
-            var blocks = findMarkerBlocks(roots);
+            // 清掉已被页面移除的待复查元素（gimi 2026-12-01），免得 pendingLens 滞留
+            pendingLens = pendingLens.filter(function(x) { return x.el.isConnected; });
+            // 探活（§5.7）：只按元素去重（冷读 🔴1：原按文本哈希去重，相同文本的
+            // 探活第二次起永不应答）。基线期只把元素标记为历史、不应答（旧探活不
+            // 刷屏）；基线后新元素立即应答并带扫描诊断；不等流式稳定（探活文本
+            // 完整出现才匹配到全串）
+            probeAcked = probeAcked.filter(function(x) { return x.isConnected; });
+            var probes = findMarkerBlocks([document.body], PROBE);
+            for (var q = 0; q < probes.length; q++) {
+            var pb = probes[q];
+            if (probeAcked.indexOf(pb.el) >= 0) continue;
+            probeAcked.push(pb.el);
+            if (silent || !baselineDone || Date.now() < baselineUntil) continue;
+            try { bridge.onProbeAck(diagnose(), window.__museCopyToken); } catch (e) {}
+            }
+            if (Object.keys(pendingTexts).length > 50) pendingTexts = {};
+            var blocks = findMarkerBlocks(roots, MARKER);
             var fresh = [];
             for (var i = 0; i < blocks.length; i++) {
             var b = blocks[i];
@@ -1347,26 +1439,34 @@ class MainActivity : AppCompatActivity() {
             if (seen[hashOf(b.text)]) continue;
             fresh.push(b);
             }
-            if (!fresh.length) return;
+            lastScanInfo = '块' + blocks.length + ' 新' + fresh.length + ' [' + fresh.map(function(x) { return x.text.slice(0, 12); }).join('/') + ']';
+            if (!fresh.length) { lastScanInfo += ' 无新'; return; }
             // 基线期（注入后 5 秒内或切对话静默重扫）：只记录不上报（冷读 🔴1①）
             if (silent ||!baselineDone || Date.now() < baselineUntil) {
             for (var s = 0; s < fresh.length; s++) markSeen(fresh[s]);
+            lastScanInfo += ' 基线记seen';
             return;
             }
-            // 单次新增带标记块 >3 个视为整表/批量渲染（冷读 🔴1②）：只记 seen 不上报，
-            // 真新消息一次只来一条。
-            if (fresh.length > 3) {
-            for (var m = 0; m < fresh.length; m++) markSeen(fresh[m]);
-            return;
+            // 历史块先记 seen（向上懒加载/虚拟列表重挂载的旧消息），不计入批量守卫
+            var cand = [];
+            for (var h = 0; h < fresh.length; h++) {
+            if (isHistoryBlock(fresh[h].el)) markSeen(fresh[h]);
+            else cand.push(fresh[h]);
+            }
+            // 批量守卫（冷读 🔴1②，2026-12-01 修）：候选 >3 视为批量渲染，
+            // 但保留最新一条继续判定——原整批吞掉，长对话里旧消息重挂载
+            // 会把真新消息一起吞掉（真机第五次测试疑似此因）
+            if (cand.length > 3) {
+            for (var m = 0; m < cand.length - 1; m++) markSeen(cand[m]);
+            cand = cand.slice(cand.length - 1);
+            lastScanInfo += ' 批量留最新';
             }
             var needRecheck = false;
-            for (var n = 0; n < fresh.length; n++) {
-            var block = fresh[n];
-            // 向上懒加载的历史消息：只记 seen 不上报（冷读 🔴1③）
-            if (isHistoryBlock(block.el)) { markSeen(block); continue;}
-            // 流式稳定性（冷读 🟡3）：同一元素文本长度连续两次 scan 没变才上报，
-            // 避开半截文本先报、全文再报一次。页面“生成中”信号（停止按钮等）
-            // 要真机 DOM 才能定锚，本轮不做，先用长度复查兜底。
+            for (var n = 0; n < cand.length; n++) {
+            var block = cand[n];
+            // 流式稳定性（冷读 🟡3，2026-12-01 修）：同元素长度不变，或同文本
+            // （哈希+长度）在两次 scan 都出现（页面重渲染换元素时不重置），
+            // 避开半截文本先报、全文再报一次，也防元素 churn 永不稳定。
             var stable = false;
             for (var p = 0; p < pendingLens.length; p++) {
             if (pendingLens[p].el === block.el) {
@@ -1375,12 +1475,17 @@ class MainActivity : AppCompatActivity() {
             break;
             }
             }
+            var th = hashOf(block.text);
+            if (!stable && pendingTexts[th] === block.text.length) stable = true;
             if (stable) {
             markSeen(block);
             report(block);
+            lastScanInfo += ' 已上报';
             } else {
             if (p === pendingLens.length) pendingLens.push({ el: block.el, len: block.text.length});
+            pendingTexts[th] = block.text.length;
             needRecheck = true;
+            lastScanInfo += ' 待稳定';
             }
             }
             // 有待稳定的块时主动安排一次复查（文本停住后不会再有 mutation 触发 scan）
@@ -1404,9 +1509,11 @@ class MainActivity : AppCompatActivity() {
 
             function scheduleScan(roots) {
             // 单页应用切了对话：立即置 baselineDone=false 停上报，等 DOM 安静 1.5 秒
-            // 再静默重建基线（gimi #3 并入 🔴1），历史里的旧提醒不弹
-            if (location.href !== lastHref) {
-            lastHref = location.href;
+            // 再静默重建基线（gimi #3 并入 🔴1），历史里的旧提醒不弹。
+            // 只比 pathname（2026-12-01 修）：href 的 hash/query 变化不算切对话，
+            // 免得新消息触发 URL 微调就把基线重置、把新消息静默吞掉
+            if (location.pathname !== lastPath) {
+            lastPath = location.pathname;
             baselineDone = false;
             baselineUntil = Date.now() + 5000;
             armBaseline();
@@ -1415,9 +1522,16 @@ class MainActivity : AppCompatActivity() {
             // 基线未建完期间：只续基线计时，不做普通判定
             if (!baselineDone) { armBaseline(); return; }
             // 防抖：文本连续 3 秒无变化才判定，避开流式输出半截文本（冷读 🟡3，
-            // 原 1.5 秒拉长到 3 秒）
+            // 原 1.5 秒拉长到 3 秒）。
+            // 判定扫全页（2026-12-01 修）：只扫最后一批 mutation 的 roots 会漏掉
+            // 消息节点（防抖期间 roots 被后续无关变动覆盖），全页扫靠 textContent
+            // 预筛扛得住；roots 参数保留不用
+            // 防抖最长等待 10 秒（2026-12-01 修）：活跃对话里 mutation 不断会把
+            // 3 秒防抖一直重置、判定饿死；从第一次变动起最多等 10 秒强制判定
+            if (!firstMutAt) firstMutAt = Date.now();
             if (scanTimer) clearTimeout(scanTimer);
-            scanTimer = setTimeout(function() { scan(false, roots); }, 3000);
+            var wait = Math.min(3000, Math.max(0, 10000 - (Date.now() - firstMutAt)));
+            scanTimer = setTimeout(function() { firstMutAt = 0; if (document.body) scan(false, [document.body]); }, wait);
             }
 
             var observer = new MutationObserver(function(mutations) {
@@ -1440,8 +1554,11 @@ class MainActivity : AppCompatActivity() {
             observer.observe(document.body, { childList: true, subtree: true, characterData: true});
             }
             // 注入后先等页面把历史消息渲染完，再建基线（基线之前的不弹）；
-            // 基线窗口 5 秒（冷读 🔴1①），慢渲染迟到的旧消息也只记录不上报
-            setTimeout(function() { if (document.body) scan(true, [document.body]); baselineDone = true;}, 5000);
+            // 基线窗口 5 秒（冷读 🔴1①），慢渲染迟到的旧消息也只记录不上报。
+            // 用 armBaseline 而非裸 setTimeout（gimi 2026-12-01）：裸定时器会在切对话
+            // 重置基线后强行置 baselineDone，破坏基线期；armBaseline 只在 DOM 安静
+            // 1.5 秒时完成，baselineUntil 5 秒窗口在 scan 里继续兜底
+            armBaseline();
             return 'installed';
             })()
         """.trimIndent()
@@ -1525,16 +1642,9 @@ class MainActivity : AppCompatActivity() {
             val prefs = getSharedPreferences("muse_float", MODE_PRIVATE)
             val hash = monitorHash(snippet)
             val seen = loadMonitorHashes(prefs)
-            if (hash in seen) return // 同一条已弹过（或前台已见过），不重复弹
+            if (hash in seen) return // 同一条已弹过，不重复弹
 
-            if (isForeground) {
-                // 用户正看着对话，消息就在眼前，不弹（§5.3）；记入已见，不会事后补弹
-                persistMonitorHash(hash)
-                lastNotifyTimeText = "前台已见未弹"
-                updateDiag()
-                return
-            }
-
+            // 前台也弹（2026-12-01 用户定：不管前台后台，带标记就弹，取代原 §5.3 前台不弹）
             val nm = getSystemService(NotificationManager::class.java)
             // 通知权限未开时 notify() 会静默无-op（冷读 🟢1）：先查，没开就
             // 诊断留痕、不计数、也不落盘去重哈希（冷读 🟢2：权限开好后还能补弹）
@@ -1545,7 +1655,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val now = SystemClock.elapsedRealtime()
-            val inWindow = now - lastNotifyMs < 30_000
+            val inWindow = lastNotifyMs > 0 && now - lastNotifyMs < 30_000
             notifyMergeCount = if (inWindow) notifyMergeCount + 1 else 1
             // 通话中静默（冷读 🟡4，选实现路）：用 AudioManager 音频模式判定，
             // 只认 MODE_IN_COMMUNICATION / MODE_IN_CALL 两种通话模式——
@@ -1594,6 +1704,14 @@ class MainActivity : AppCompatActivity() {
             lastNotifyTimeText = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
                 .format(java.util.Date()) + if (inCall) "(通话中静默)" else ""
             updateDiag()
+            // 闭环回执（2026-12-01 用户要求）：真弹出去后往对话里发一条回执，
+            // 助手侧能直接看见"已弹"，不用用户转达；合并/静默时文案带状态（冷读 🟢4）
+            val note = when {
+                inCall -> "（通话中静默）"
+                inWindow -> "（合并更新）"
+                else -> ""
+            }
+            sendReceiptToChat(snippet, note)
         } catch (e: Exception) {
             Log.w("MuseFloat", "handleMonitorMessage failed", e)
         }
@@ -1606,10 +1724,120 @@ class MainActivity : AppCompatActivity() {
         return digest.joinToString("") { "%02x".format(it) }.take(16)
     }
 
-    /** 诊断栏里的通知状态一段：监听装没装、弹过几次、最近一次什么时候。 */
+    /**
+     * 闭环回执（2026-12-01 用户要求）：通知真发出去后，往当前对话自动发一条
+     * 【Float回执】消息，助手侧能看见弹没弹，不用用户转达。
+     * 回执是用户消息、不带【监控提醒】标记，不会递归触发监听。
+     * 输入框里有用户正在打的字时不发（不抢输入框），诊断栏照常留痕。
+     * 失败静默（日志留痕），不影响通知本身。
+     */
+    private fun sendReceiptToChat(snippet: String, statusNote: String = "") {
+        val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+            .format(java.util.Date())
+        sendChatText("【Float回执】监控提醒已弹$statusNote（$time）：$snippet")
+    }
+
+    /**
+     * 往当前对话自动发一条用户消息（回执/探活应答共用通道）。
+     * 输入框忙（用户正在打字）时 5 秒后重试一次（冷读 🟡2）；失败记进诊断栏，
+     * 不静默丢失——助手侧探活无应答时能从诊断栏看出是"忙"还是"没活"。
+     */
+    private fun sendChatText(text: String, retried: Boolean = false) {
+        try {
+            if (!::webView.isInitialized) return
+            // 输入框/发送按钮查找与 clickSendButton 同口径（冷读 🟡1/🟡2）：
+            // 输入框优先认分享流程打的 data-muse-target 标记；按钮只在输入框的
+            // form/向上 5 层容器内找（不回退全页，防误点侧栏/弹窗按钮），
+            // 用指针事件序列触发（裸 .click() 在 React 页可能不触发发送）
+            val js = """
+                (function() {
+                  var text = ${org.json.JSONObject.quote(text)};
+                  if (!/(^|\.)muse\.ai${'$'}/i.test(location.hostname)) return 'not-muse';
+                  function isVisible(el) {
+                    return !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                  }
+                  function isEnabled(btn) {
+                    return !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+                  }
+                  var input = document.querySelector('[data-muse-target="1"]') ||
+                              document.querySelector('textarea') ||
+                              document.querySelector('[contenteditable]:not([contenteditable="false"])') ||
+                              document.querySelector('[role="textbox"]');
+                  if (!input) return 'no-input';
+                  var cur = (input.value !== undefined ? input.value : (input.innerText || '')) || '';
+                  if (cur.trim()) return 'busy';
+                  if (input.tagName === 'TEXTAREA') {
+                    var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                    setter.call(input, text);
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                  } else {
+                    input.focus();
+                    document.execCommand('insertText', false, text);
+                  }
+                  var roots = [];
+                  var form = input.closest('form');
+                  if (form) roots.push(form);
+                  var node = input.parentElement;
+                  for (var d = 0; d < 5 && node && node !== document.body; d++) {
+                    roots.push(node);
+                    node = node.parentElement;
+                  }
+                  var selectors = [
+                    'button[type="submit"]',
+                    'button[aria-label*="Send" i]',
+                    'button[aria-label*="发送"]',
+                    'button[data-testid*="send" i]',
+                    'button[title*="Send" i]',
+                    'button[title*="发送"]'
+                  ];
+                  var btn = null;
+                  for (var r = 0; r < roots.length && !btn; r++) {
+                    for (var i = 0; i < selectors.length; i++) {
+                      var b = roots[r].querySelector(selectors[i]);
+                      if (b && isVisible(b) && isEnabled(b)) { btn = b; break; }
+                    }
+                  }
+                  if (btn) {
+                    var PE = window.PointerEvent || MouseEvent;
+                    ['pointerdown', 'pointerup'].forEach(function(type) {
+                      try {
+                        btn.dispatchEvent(new PE(type,
+                          { bubbles: true, cancelable: true, view: window, pointerId: 1, isPrimary: true }));
+                      } catch (e) {}
+                    });
+                    btn.click();
+                    return 'sent';
+                  }
+                  var ev = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                  input.dispatchEvent(new KeyboardEvent('keydown', ev));
+                  input.dispatchEvent(new KeyboardEvent('keyup', ev));
+                  return 'enter';
+                })()
+            """.trimIndent()
+            webView.evaluateJavascript(js) { r ->
+                Log.i("MuseFloat", "chat send: $r")
+                val res = (r ?: "").trim('"')
+                if (res == "busy" || res == "no-input" || res == "not-muse") {
+                    val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+                        .format(java.util.Date())
+                    lastChatSendFailText = "回执未发（$res）$t"
+                    updateDiag()
+                    if (res == "busy" && !retried) {
+                        webView.postDelayed({ sendChatText(text, true) }, 5000)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "sendChatText failed", e)
+        }
+    }
+
+    /** 诊断栏里的通知状态一段：监听装没装、弹过几次、合并几次、最近一次什么时候。 */
     private fun notifySummary(): String {
         val installed = if (notifyListenerInstalled) "监听已装" else "监听未装"
-        return "通知:$installed 弹${notifyCount}次 最近$lastNotifyTimeText"
+        val merge = if (notifyMergeCount > 1) "（合并${notifyMergeCount}次）" else ""
+        val fail = if (lastChatSendFailText.isNotEmpty()) " $lastChatSendFailText" else ""
+        return "通知:$installed 弹${notifyCount}次$merge 最近$lastNotifyTimeText$fail"
     }
 
     /**
@@ -1625,6 +1853,29 @@ class MainActivity : AppCompatActivity() {
             request.grant(audioOnly)
         } else {
             request.deny()
+        }
+    }
+
+    /**
+     * 保活解绑（2026-12-01 用户定）：打开 Float 就自动启动保活服务，
+     * 不再要求先点"开悬浮窗"。悬浮窗权限/麦克风没授时不自动起
+     * （服务挂窗失败会自停并提示），状态栏照常提示用户去开。
+     * 悬浮窗按钮仍可手动停/启服务（用户主动关的，靠 float_enabled 偏好记录，
+     * 开机自启只在偏好为开时恢复，见 BootReceiver）。
+     */
+    private fun startKeepaliveIfNeeded() {
+        try {
+            if (FloatService.isRunning) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                !Settings.canDrawOverlays(this)
+            ) return
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) return
+            ContextCompat.startForegroundService(this, Intent(this, FloatService::class.java))
+            setFloatEnabledPref(true)
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "auto keepalive failed", e)
         }
     }
 
@@ -1738,8 +1989,8 @@ class MainActivity : AppCompatActivity() {
             !micOk -> "状态：未给麦克风权限，语音通话无法使用"
             !overlayOk -> "状态：未开悬浮窗权限"
             FloatService.isRunning -> "状态：悬浮窗运行中，切 App 通话不断"
-            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
-            else -> "状态：就绪，点“开悬浮窗”开始保活"
+            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，重开 Float 自动恢复"
+            else -> "状态：就绪，打开 Float 自动保活"
         }
         // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉；
         // 通知状态一段同样常驻附上，两个写入方都带，互不冲掉（自查 🟡6）

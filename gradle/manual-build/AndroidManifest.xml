@@ -5,8 +5,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ian.musefloat"
-    android:versionCode="9"
-    android:versionName="1.5.3">
+    android:versionCode="13"
+    android:versionName="1.5.7">
     <!-- 手动编译版：aapt2 直接链接时 package 属性必须写在 manifest 里
          （Gradle 版的包名在 app/build.gradle.kts 的 applicationId 里，manifest 不写） -->
 
@@ -37,6 +37,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 监控提醒通知振动（普通权限，装上就有；不声明渠道开了振动也不生效） -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 开机自启（需求 §5.8）：重启后自动恢复保活 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="true"
@@ -64,6 +66,16 @@
             android:name=".FloatService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- 开机/更新自启（需求 §5.8）：系统广播，只在 float_enabled 开时恢复保活 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!--
           接收系统分享（微信文章分享菜单里能选到 Muse Float 的关键）：

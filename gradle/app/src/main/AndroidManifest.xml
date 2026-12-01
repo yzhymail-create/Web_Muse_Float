@@ -23,6 +23,10 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Android 13+ 通知权限（前台服务的通知本身豁免，声明了无妨） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 监控提醒通知振动（普通权限，装上就有；不声明渠道开了振动也不生效） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 开机自启（需求 §5.8）：重启后自动恢复保活 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="true"
@@ -69,6 +73,16 @@
             android:name=".FloatService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- 开机/更新自启（需求 §5.8）：系统广播，只在 float_enabled 开时恢复保活 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!--
           foregroundServiceType="microphone"：Android 14 强制要求。
           不声明类型，targetSdk 34 的应用调 startForeground 会直接抛
