@@ -3,12 +3,17 @@ package com.ian.musefloat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -48,13 +53,19 @@ import android.widget.Toast
  * 4. 悬浮窗 + 前台服务（FloatService）让进程保持“可见”级别，
  *    大幅降低被系统回收的概率。
  * 5. JS 桥 MuseFloatNotify（与通知功能共用，见工程技术描述 §3.3）：
- *    本版只提供 copyText——网页复制走原生写系统剪贴板（复制修复，
+ *    提供 copyText（网页复制走原生写系统剪贴板，复制修复）与
+ *    onMonitorMessage（监控通知：带【监控提醒】标记的新消息弹系统通知，
  *    见 ~/workspace/muse-float-notify-research/复制失败分析_20261130.md §3.2）。
  */
 class MainActivity : Activity() {
 
     companion object {
         const val MUSE_URL = "https://muse.ai"
+        // 监控提醒通知渠道/通知 ID：与保活渠道 muse_float_keepalive、ID 1/2 分开
+        const val MONITOR_CHANNEL_ID = "muse_float_messages"
+        // 通话中静默渠道（冷读 🟡4）：低重要性不响铃不振动，通话中改走这个渠道
+        const val MONITOR_SILENT_CHANNEL_ID = "muse_float_messages_silent"
+        const val MONITOR_NOTIF_ID = 1001
         private const val REQ_MIC = 1
         private const val REQ_NOTIFICATION = 2
     }
@@ -104,6 +115,20 @@ class MainActivity : Activity() {
     @Volatile
     private var currentPageUrl: String? = null
 
+    // ---- 监控通知（工程技术描述 §3–§5，2026-12-01 实施）----
+    // Activity 是否在前台：前台时用户正看着对话，不弹通知（§3.5/§5.3）。
+    // 桥在 Binder 线程读它，故 @Volatile；onResume/onPause 维护。
+    @Volatile
+    private var isForeground = false
+    // 通知监听 JS 是否已注入成功（诊断栏显示，锚点失效时一眼能看出来）
+    @Volatile
+    private var notifyListenerInstalled = false
+    // 已弹通知计数 + 最近一次时间（诊断栏留痕）；30 秒限流窗口内合并的条数
+    private var notifyCount = 0
+    private var notifyMergeCount = 0
+    private var lastNotifyMs = 0L
+    private var lastNotifyTimeText = "暂无"
+
     // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
     private var busyDeadlineMs = 0L
     // 看门狗（修冷读审查 🟡3）：分享链路最后一次有进展的时间 + 看门狗 Runnable 本体
@@ -135,6 +160,10 @@ class MainActivity : Activity() {
         btnFloat = findViewById(R.id.btn_float)
         btnReload = findViewById(R.id.btn_reload)
         tvStatus = findViewById(R.id.tv_status)
+
+        // 监控提醒的通知渠道先建好（幂等，重复调无副作用）：
+        // 渠道独立于保活渠道，保活是 IMPORTANCE_LOW 不弹窗，监控提醒要弹横幅
+        createMonitorChannel()
 
         setupWebView()
         webView.loadUrl(MUSE_URL)
@@ -560,7 +589,7 @@ class MainActivity : Activity() {
     private fun updateDiag() {
         if (::tvStatus.isInitialized) {
             val pauseNote = if (shareQueuePaused) " / 队列暂停中" else ""
-            tvStatus.text = "${shareSummary()} / $diagFill / $diagSend$pauseNote"
+            tvStatus.text = "${shareSummary()} / $diagFill / $diagSend$pauseNote / ${notifySummary()}"
         }
     }
 
@@ -884,7 +913,7 @@ class MainActivity : Activity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-        // JS 桥（与通知功能共用，见工程技术描述 §3.3）：本版只提供 copyText，
+        // JS 桥（与通知功能共用，见工程技术描述 §3.3）：提供 copyText 与 onMonitorMessage，
         // 网页点“复制”时由注入 JS 把文本转过来，原生写系统剪贴板（复制修复）。
         // 桥对 WebView 内任何页面可见，原生侧做来源校验+截断+限流（见 NotifyBridge）。
         webView.addJavascriptInterface(NotifyBridge(), "MuseFloatNotify")
@@ -895,7 +924,11 @@ class MainActivity : Activity() {
                 // 主动暂停（采纳 ChatGPT fix/v1.5.1）：导航一离开 Muse 页就暂停
                 // 在途条目，不等下一次填入/发送检查点被动发现；
                 // pauseCurrentItemForPage 幂等，无在途条目直接返回
-                if (!isMusePageUrl(url)) pauseCurrentItemForPage()
+                if (!isMusePageUrl(url)) {
+                    pauseCurrentItemForPage()
+                    // 离开 Muse 页监听 JS 已随旧页面没了，诊断别再显示"已装"（冷读 🟢5）
+                    notifyListenerInstalled = false
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -911,6 +944,8 @@ class MainActivity : Activity() {
                 processShareQueue()
                 // 注入复制接管 JS（只对 muse.ai 页面，见 injectCopyHook）
                 injectCopyHook(url)
+                // 注入监控通知监听 JS（只对 muse.ai 页面，见 injectNotifyListener）
+                injectNotifyListener(url)
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -947,6 +982,9 @@ class MainActivity : Activity() {
                     shareAttemptToken++
                     // 崩溃重建后同一条目重试要重查防重复（v1.5.1 冷读 🟢5）
                     dupCheckedItemId = null
+                    // WebView 重建后监听 JS 要等新页面 onPageFinished 重注入，
+                    // 这期间诊断别显示"已装"（通知冷读 🟢5）
+                    notifyListenerInstalled = false
                     val parent = view.parent as? ViewGroup
                     val params = view.layoutParams
                     parent?.removeView(view)
@@ -1019,7 +1057,7 @@ class MainActivity : Activity() {
 
     /**
      * 网页→原生的桥（与通知功能共用同一个桥对象，见工程技术描述 §3.3）。
-     * 本版只提供 copyText（复制修复）；通知的 onNewMessage 后续加在这里。
+     * 提供 copyText（复制修复）与 onMonitorMessage（监控通知，2026-12-01 加）。
      *
      * 安全边界（桥对 WebView 内任何 frame 都可见，含页面内嵌的跨域 iframe）：
      * 1. 主 frame 令牌：copyToken 每次页面加载随机生成，只随注入 JS 发给主 frame
@@ -1034,6 +1072,10 @@ class MainActivity : Activity() {
     inner class NotifyBridge {
         @Volatile
         private var lastCopyMs = 0L
+        // onMonitorMessage 桥层限流（冷读 🟡6）：两次接受至少隔 1 秒，
+        // Binder 线程用 @Volatile 时间戳比对，超限直接 return，照 copyText 写法
+        @Volatile
+        private var lastMonitorMs = 0L
 
         @JavascriptInterface
         fun copyText(text: String?, token: String?): Boolean {
@@ -1055,6 +1097,40 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 Log.w("MuseFloat", "copyText write failed", e)
                 false
+            }
+        }
+
+        /**
+         * 监控通知入口：注入的监听 JS 发现带【监控提醒】标记的新助手消息时调这里，
+         * snippet 是已剥掉标记前缀的摘要文本（JS 侧已截断，原生侧再截一次）。
+         *
+         * 安全边界与 copyText 同一套（自查 🔴1）：必须带主 frame 令牌——
+         * @JavascriptInterface 回调不带调用方来源，页面内嵌的跨域 iframe 也能调桥，
+         * 光查 webView.url 挡不住 iframe；令牌只随注入发给主 frame，跨域 iframe
+         * 拿不到（同源策略隔离），校验不过直接丢弃。再叠加来源校验（当前页必须是
+         * muse.ai）、文本截断、原生侧去重+限流（见 handleMonitorMessage）。
+         * 记录在案（冷读 🟢6）：令牌放在 window 全局，主 frame 内页面自身脚本
+         * 也能读到并伪造监控通知，属已接受风险——令牌防的是跨域 iframe，
+         * 不是页面本身，别误以为令牌能防页面自己。
+         * 异常全兜住：桥方法抛异常会崩 App，这里不许抛。
+         */
+        @JavascriptInterface
+        fun onMonitorMessage(snippet: String?, token: String?) {
+            try {
+                if (snippet.isNullOrBlank()) return
+                if (token == null || token != copyToken) return
+                if (!isMusePageUrl(currentPageUrl)) return
+                // 桥层限流（冷读 🟡6）：两次接受至少隔 1 秒，超限直接丢弃，
+                // 不进主线程做 prefs 读+落盘（30 秒合并只压响铃，不压调用本身）
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastMonitorMs < 1000) return
+                lastMonitorMs = now
+                val text = snippet.replace(Regex("\\s+"), " ").trim().take(200)
+                if (text.isEmpty()) return
+                // 桥在 Binder 线程被调用，发通知和改诊断都切回主线程
+                runOnUiThread { handleMonitorMessage(text) }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "onMonitorMessage failed", e)
             }
         }
     }
@@ -1153,6 +1229,409 @@ class MainActivity : Activity() {
     }
 
     /**
+     * 注入监控通知监听 JS（工程技术描述 §3.1/§3.2/§4.1）：
+     * MutationObserver 盯页面 DOM，发现以【监控提醒】开头的新助手消息，
+     * 经桥调 onMonitorMessage 弹系统通知；普通回复不带标记、永远不弹。
+     *
+     * 已知限制（自查 🔴2，写死在案）：JS 只能看到当前打开的对话页面，
+     * 监控消息若发在别的对话（Float 正开着其他对话），这里看不到、不会弹；
+     * 内容不丢，用户切回主对话能看到。第一版接受此限制，第二步再议。
+     *
+     * 防误弹（自查 🔴3）：注入后先建基线（页面上已有的带标记消息只记录不弹），
+     * 切对话时静默重建基线，流式输出等文本稳定 3 秒再判定（冷读 🟡3）。
+     * 历史误弹三件套（冷读 🔴1）：注入后 5 秒基线窗口只记录不上报；
+     * 单次新增带标记块 >3 个视为批量渲染只记 seen；新增块位置在已有
+     * 消息之前（向上懒加载）只记 seen。
+     * JS 独立文件留痕：~/workspace/muse-float-notify-research/notify_listener.js
+     * （改 JS 先改该文件过 node --check，再同步嵌入此处，冷读 🟢8）。
+     * 只对 muse.ai 页面注入（与 injectCopyHook 同一个域名门）。
+     * 令牌不单独发：JS 每次调桥时动态读 window.__museCopyToken，
+     * 与 copyText 共用同一套主 frame 令牌（injectCopyHook 每次加载轮换）。
+     * JS 先写成独立文件过 node --check 再嵌入（工作区铁律，自查 🟡9）。
+     */
+    private fun injectNotifyListener(url: String?) {
+        if (!isMusePageUrl(url)) return
+        val js = """
+            (function() {
+            if (window.__museNotifyInstalled) return 'installed';
+            var bridge = window.MuseFloatNotify;
+            if (!bridge || typeof bridge.onMonitorMessage!== 'function') return 'no-bridge';
+            window.__museNotifyInstalled = true;
+
+            var MARKER = '【监控提醒】';
+            // 已见过的带标记消息哈希：基线（注入时页面上已有的）+ 本会话已上报的，
+            // 都记在这里，只对之后新出现的上报（自查 🔴3：切对话/历史加载不误弹）
+            // 记录在案（冷读 🟢7）：seen 无界增长，只记带标记消息的哈希、量级小；
+            // 原生侧还有一层持久化去重兜底，本轮不改。
+            var seen = {};
+            var baselineDone = false;
+            // 基线窗口（冷读 🔴1①）：注入后 5 秒内只记录不上报，慢渲染迟到的历史消息不误弹
+            var baselineUntil = Date.now() + 5000;
+            var lastHref = location.href;
+            var scanTimer = null;
+            var baselineTimer = null;
+            var recheckTimer = null;
+            // 已见块里文档顺序最靠后的一个元素（懒加载方向判定用，冷读 🔴1③）
+            var lastSeenEl = null;
+            // 流式稳定性待复查表：元素 -> 上次见到的文本长度（冷读 🟡3）
+            var pendingLens = [];
+
+            function hashOf(s) {
+            var h = 5381;
+            for (var i = 0; i < s.length; i++) { h = ((h << 5) + h + s.charCodeAt(i)) | 0;}
+            return 'h' + h + '_' + s.length;
+            }
+
+            // 找“最深的、以标记开头的元素”：消息正文容器。
+            // 不绑死某个选择器（页面结构真机才知道），用文本特征找，页面改版只伤一层。
+            // 现状说明（冷读 🟡2，本轮未收紧）：现判定认“任意段落开头”，不认“消息开头”，
+            // 普通回复中间某段以标记开头（如讨论本功能时贴示例）也会命中。
+            // 收紧到消息级要先在真机上拿到消息容器的结构特征定锚，待真机 DOM 后再改，
+            // 不要当成已修。
+            // 性能（冷读 🟡5）：只扫传入的 roots 子树（MutationObserver 的 addedNodes），
+            // 不再全量 querySelectorAll('*')；预筛用 textContent（不触发布局），
+            // 命中候选才读 innerText。
+            function findMarkerBlocks(roots) {
+            var out = [];
+            function consider(el) {
+            var tag = el.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA' || tag === 'INPUT') return;
+            // 输入区里的文字不算消息（用户自己打的标记不弹）；
+            // 裸 contenteditable（空值）也可编辑，选择器不带 ="true"（冷读 🟡1 部分，
+            // 与 v1.5.1 冷读 🟢2 同一教训）
+            if (el.closest && el.closest('textarea, [contenteditable], form')) return;
+            // 能识别出是用户消息的跳过。现状（冷读 🟡1 部分）：data-role/data-author
+            // 是猜测属性，muse.ai 真实 DOM 未验证过，识别不出时靠标记约定
+            // （只有助手发标记）；真实判别特征待真机 DOM 定锚，本轮不动。
+            if (el.closest && el.closest('[data-role="user"], [data-author="user"]')) return;
+            // 预筛：textContent 不以标记开头直接跳过，不读 innerText
+            if ((el.textContent || '').trim().indexOf(MARKER)!== 0) return;
+            var t = (el.innerText || '').trim();
+            if (t.indexOf(MARKER)!== 0) return;
+            // 只留最深的：子元素也以标记开头时，父元素不算（预筛同样先用 textContent）
+            var deeper = false;
+            var kids = el.querySelectorAll('*');
+            for (var j = 0; j < kids.length; j++) {
+            if ((kids[j].textContent || '').trim().indexOf(MARKER)!== 0) continue;
+            if ((kids[j].innerText || '').trim().indexOf(MARKER) === 0) { deeper = true; break;}
+            }
+            if (!deeper) out.push({ el: el, text: t});
+            }
+            for (var r = 0; r < roots.length; r++) {
+            var root = roots[r];
+            if (!root || root.nodeType!== 1) continue;
+            consider(root);
+            var all = root.querySelectorAll('*');
+            for (var i = 0; i < all.length; i++) consider(all[i]);
+            }
+            return out;
+            }
+
+            function markSeen(block) {
+            seen[hashOf(block.text)] = true;
+            // 维护“最靠后的已见块”：新块在它之后才更新（文档顺序比序）
+            if (!lastSeenEl ||!lastSeenEl.isConnected ||
+            (lastSeenEl.compareDocumentPosition(block.el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+            lastSeenEl = block.el;
+            }
+            // 从待复查表里去掉（已定性，不用再等稳定）
+            for (var i = pendingLens.length - 1; i >= 0; i--) {
+            if (pendingLens[i].el === block.el) pendingLens.splice(i, 1);
+            }
+            }
+
+            // 懒加载方向判定（冷读 🔴1③）：新增块位置在已有消息之前（向上插入的
+            // 历史消息）只记 seen 不上报；真新消息总是追加在列表末尾。
+            function isHistoryBlock(el) {
+            if (!lastSeenEl ||!lastSeenEl.isConnected || el === lastSeenEl) return false;
+            return (lastSeenEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING)!== 0;
+            }
+
+            function report(block) {
+            var snippet = block.text.slice(MARKER.length).replace(/\s+/g, ' ').trim().slice(0, 200);
+            if (!snippet) return;
+            // 令牌从 window 全局动态读（冷读 🟢6，记录在案）：主 frame 内页面自身脚本
+            // 也能读到并伪造监控通知，属已接受风险——令牌防的是跨域 iframe，不是页面本身。
+            try { bridge.onMonitorMessage(snippet, window.__museCopyToken);} catch (e) {}
+            }
+
+            function scan(silent, roots) {
+            var blocks = findMarkerBlocks(roots);
+            var fresh = [];
+            for (var i = 0; i < blocks.length; i++) {
+            var b = blocks[i];
+            // 流式输出刚冒头时文本可能只有标记本身，等内容出来再判
+            if (b.text.length <= MARKER.length + 2) continue;
+            if (seen[hashOf(b.text)]) continue;
+            fresh.push(b);
+            }
+            if (!fresh.length) return;
+            // 基线期（注入后 5 秒内或切对话静默重扫）：只记录不上报（冷读 🔴1①）
+            if (silent ||!baselineDone || Date.now() < baselineUntil) {
+            for (var s = 0; s < fresh.length; s++) markSeen(fresh[s]);
+            return;
+            }
+            // 单次新增带标记块 >3 个视为整表/批量渲染（冷读 🔴1②）：只记 seen 不上报，
+            // 真新消息一次只来一条。
+            if (fresh.length > 3) {
+            for (var m = 0; m < fresh.length; m++) markSeen(fresh[m]);
+            return;
+            }
+            var needRecheck = false;
+            for (var n = 0; n < fresh.length; n++) {
+            var block = fresh[n];
+            // 向上懒加载的历史消息：只记 seen 不上报（冷读 🔴1③）
+            if (isHistoryBlock(block.el)) { markSeen(block); continue;}
+            // 流式稳定性（冷读 🟡3）：同一元素文本长度连续两次 scan 没变才上报，
+            // 避开半截文本先报、全文再报一次。页面“生成中”信号（停止按钮等）
+            // 要真机 DOM 才能定锚，本轮不做，先用长度复查兜底。
+            var stable = false;
+            for (var p = 0; p < pendingLens.length; p++) {
+            if (pendingLens[p].el === block.el) {
+            if (pendingLens[p].len === block.text.length) stable = true;
+            else pendingLens[p].len = block.text.length;
+            break;
+            }
+            }
+            if (stable) {
+            markSeen(block);
+            report(block);
+            } else {
+            if (p === pendingLens.length) pendingLens.push({ el: block.el, len: block.text.length});
+            needRecheck = true;
+            }
+            }
+            // 有待稳定的块时主动安排一次复查（文本停住后不会再有 mutation 触发 scan）
+            if (needRecheck) {
+            if (recheckTimer) clearTimeout(recheckTimer);
+            recheckTimer = setTimeout(function() {
+            if (document.body) scan(false, [document.body]);
+            }, 1000);
+            }
+            }
+
+            function armBaseline() {
+            // DOM 连续 1.5 秒无变动才建基线（gimi #3 并入 🔴1）：每次有变动就重新计时，
+            // 不靠固定延时猜渲染完成
+            if (baselineTimer) clearTimeout(baselineTimer);
+            baselineTimer = setTimeout(function() {
+            if (document.body) scan(true, [document.body]);
+            baselineDone = true;
+            }, 1500);
+            }
+
+            function scheduleScan(roots) {
+            // 单页应用切了对话：立即置 baselineDone=false 停上报，等 DOM 安静 1.5 秒
+            // 再静默重建基线（gimi #3 并入 🔴1），历史里的旧提醒不弹
+            if (location.href !== lastHref) {
+            lastHref = location.href;
+            baselineDone = false;
+            baselineUntil = Date.now() + 5000;
+            armBaseline();
+            return;
+            }
+            // 基线未建完期间：只续基线计时，不做普通判定
+            if (!baselineDone) { armBaseline(); return; }
+            // 防抖：文本连续 3 秒无变化才判定，避开流式输出半截文本（冷读 🟡3，
+            // 原 1.5 秒拉长到 3 秒）
+            if (scanTimer) clearTimeout(scanTimer);
+            scanTimer = setTimeout(function() { scan(false, roots); }, 3000);
+            }
+
+            var observer = new MutationObserver(function(mutations) {
+            // 只收集变化涉及的子树根（addedNodes + characterData 的父元素），
+            // 不再每次全量扫（冷读 🟡5）
+            var roots = [];
+            for (var i = 0; i < mutations.length; i++) {
+            var mut = mutations[i];
+            if (mut.type === 'characterData') {
+            if (mut.target.parentElement) roots.push(mut.target.parentElement);
+            } else {
+            for (var j = 0; j < mut.addedNodes.length; j++) {
+            if (mut.addedNodes[j].nodeType === 1) roots.push(mut.addedNodes[j]);
+            }
+            }
+            }
+            if (roots.length) scheduleScan(roots);
+            });
+            if (document.body) {
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true});
+            }
+            // 注入后先等页面把历史消息渲染完，再建基线（基线之前的不弹）；
+            // 基线窗口 5 秒（冷读 🔴1①），慢渲染迟到的旧消息也只记录不上报
+            setTimeout(function() { if (document.body) scan(true, [document.body]); baselineDone = true;}, 5000);
+            return 'installed';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            notifyListenerInstalled = result?.contains("installed") == true
+            Log.i("MuseFloat", "notify listener inject: $result")
+            updateDiag()
+        }
+    }
+
+    /** 建监控提醒通知渠道（独立渠道、高重要性弹横幅；幂等，可重复调）。 */
+    private fun createMonitorChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                MONITOR_CHANNEL_ID, "Muse 消息提醒", NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "监控信息出现波动时提醒（只有带监控标记的消息才弹）"
+                enableVibration(true)
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            // 通话中静默渠道（冷读 🟡4）：框架 Notification.Builder 没有 setSilent
+            // （那是 Compat 的方法，manual 树无 androidx），通话中改投这个
+            // 低重要性渠道实现不响铃不振动，通知只进通知栏
+            val silentChannel = NotificationChannel(
+                MONITOR_SILENT_CHANNEL_ID, "Muse 消息提醒（通话中静默）",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "语音通话中收到监控提醒时静默更新，不打扰通话"
+                enableVibration(false)
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(silentChannel)
+        }
+    }
+
+    /**
+     * 原生侧处理一条监控提醒（桥校验通过后在主线程调用）：
+     * 去重（摘要哈希持久化，App 重启不重弹旧消息）→ 前台不弹 →
+     * 30 秒限流合并（窗口内只更新同一条通知、不重复响铃）→ 发系统通知。
+     * 通知入口独立成方法，第二步升级 ntfy 时可直接复用（工程技术描述 §8.4）。
+     */
+    /** 读已见去重哈希（有序集合，FIFO 淘汰用）。新格式存 JSON 数组字符串；
+     *  旧 StringSet 格式存在时迁移过来（gimi #6）。 */
+    private fun loadMonitorHashes(
+        prefs: android.content.SharedPreferences
+    ): LinkedHashSet<String> {
+        val out = LinkedHashSet<String>()
+        val json = prefs.getString("notify_seen_hashes_json", null)
+        if (json != null) {
+            try {
+                val arr = org.json.JSONArray(json)
+                for (i in 0 until arr.length()) out.add(arr.optString(i))
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "notify_seen_hashes_json parse failed", e)
+            }
+        } else {
+            // 旧格式迁移：StringSet 无序，迁过来顺序任意，之后按 FIFO 维护
+            prefs.getStringSet("notify_seen_hashes", emptySet())?.let { out.addAll(it) }
+        }
+        return out
+    }
+
+    /** 把一条提醒的去重哈希落盘：有序淘汰（gimi #6 升级冷读 🟢3），
+     *  超 200 条只删最旧的、不再整表清空；持久化存 JSON 数组字符串保顺序。
+     *  同步 commit() 不改 apply()（gimi #2 不采纳）：通知频率低、写入小，
+     *  同步落盘保去重可靠（冷读 🎉5 亦肯定过）。 */
+    private fun persistMonitorHash(hash: String) {
+        val prefs = getSharedPreferences("muse_float", MODE_PRIVATE)
+        val seen = loadMonitorHashes(prefs)
+        seen.add(hash)
+        while (seen.size > 200) {
+            val it = seen.iterator()
+            it.next(); it.remove()
+        }
+        prefs.edit()
+            .putString("notify_seen_hashes_json", org.json.JSONArray(seen).toString())
+            .commit()
+    }
+
+    private fun handleMonitorMessage(snippet: String) {
+        try {
+            val prefs = getSharedPreferences("muse_float", MODE_PRIVATE)
+            val hash = monitorHash(snippet)
+            val seen = loadMonitorHashes(prefs)
+            if (hash in seen) return // 同一条已弹过（或前台已见过），不重复弹
+
+            if (isForeground) {
+                // 用户正看着对话，消息就在眼前，不弹（§5.3）；记入已见，不会事后补弹
+                persistMonitorHash(hash)
+                lastNotifyTimeText = "前台已见未弹"
+                updateDiag()
+                return
+            }
+
+            val nm = getSystemService(NotificationManager::class.java)
+            // 通知权限未开时 notify() 会静默无-op（冷读 🟢1）：先查，没开就
+            // 诊断留痕、不计数、也不落盘去重哈希（冷读 🟢2：权限开好后还能补弹）
+            if (!nm.areNotificationsEnabled()) {
+                lastNotifyTimeText = "通知权限未开，未弹"
+                updateDiag()
+                return
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            val inWindow = now - lastNotifyMs < 30_000
+            notifyMergeCount = if (inWindow) notifyMergeCount + 1 else 1
+            // 通话中静默（冷读 🟡4，选实现路）：用 AudioManager 音频模式判定，
+            // 只认 MODE_IN_COMMUNICATION / MODE_IN_CALL 两种通话模式——
+            // Float 的语音通话走 WebRTC，音频模式会切到 IN_COMMUNICATION；
+            // 普通媒体播放是 MODE_NORMAL，不误伤。通话中改静默更新
+            // （投低重要性静默渠道 + setOnlyAlertOnce，不响铃不振动），通知照常进通知栏。
+            val audio = getSystemService(AudioManager::class.java)
+            val inCall = audio.mode == AudioManager.MODE_IN_COMMUNICATION ||
+                audio.mode == AudioManager.MODE_IN_CALL
+
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            }
+            // requestCode 用 2，与保活通知的 0/1 区分，防 PendingIntent 互相覆盖（自查 🟢1）
+            val pending = PendingIntent.getActivity(
+                this, 2, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val body = if (notifyMergeCount > 1) "有 $notifyMergeCount 条新提醒：$snippet" else snippet
+            // 锁屏只显示“有新提醒”、不露正文（价格等内容不外泄，§3.4）
+            val publicVersion = Notification.Builder(this, MONITOR_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Muse")
+                .setContentText("有新提醒")
+                .build()
+            // 通话中投静默渠道，其余投高重要性渠道（冷读 🟡4）
+            val channelId = if (inCall) MONITOR_SILENT_CHANNEL_ID else MONITOR_CHANNEL_ID
+            val notification = Notification.Builder(this, channelId)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Muse 监控提醒")
+                .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                // 合并窗口内只更新内容、不重复响铃（§5.2）；通话中同样只静默更新
+                .setOnlyAlertOnce(inWindow || inCall)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
+                .build()
+            nm.notify(MONITOR_NOTIF_ID, notification)
+            // 去重哈希在 notify() 成功之后才落盘（冷读 🟢2）：发失败不吞掉这条，
+            // 计数也只在真发出去后加（冷读 🟢1）
+            persistMonitorHash(hash)
+            lastNotifyMs = now
+            notifyCount++
+            lastNotifyTimeText = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+                .format(java.util.Date()) + if (inCall) "(通话中静默)" else ""
+            updateDiag()
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "handleMonitorMessage failed", e)
+        }
+    }
+
+    /** 摘要去重哈希：对剥掉标记后的摘要算（自查 🟢9），截 16 位十六进制够用。 */
+    private fun monitorHash(text: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(16)
+    }
+
+    /** 诊断栏里的通知状态一段：监听装没装、弹过几次、最近一次什么时候。 */
+    private fun notifySummary(): String {
+        val installed = if (notifyListenerInstalled) "监听已装" else "监听未装"
+        return "通知:$installed 弹${notifyCount}次 最近$lastNotifyTimeText"
+    }
+
+
+    /**
      * 只放行音频，不放行视频。
      * 本 App 不申请摄像头权限；语音通话也只需要麦克风。
      * （以后如果要视频通话，再加 CAMERA 权限并把视频资源也放行。）
@@ -1231,11 +1710,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
+        // 回到前台：撤掉监控提醒通知、合并计数清零（§5.2）
+        try {
+            getSystemService(NotificationManager::class.java).cancel(MONITOR_NOTIF_ID)
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "cancel monitor notification failed", e)
+        }
+        notifyMergeCount = 0
         // 从系统设置页回来时刷新状态（悬浮窗权限可能刚开好）
         updateStatus()
     }
 
     override fun onPause() {
+        isForeground = false
         // 只把 Cookie 写到磁盘，保证登录态不断。
         // 注意：这里故意不调 webView.onPause()——调了会停掉 JS 计时器和媒体，通话可能断。
         CookieManager.getInstance().flush()
@@ -1272,8 +1760,10 @@ class MainActivity : Activity() {
             FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
             else -> "状态：就绪，点“开悬浮窗”开始保活"
         }
-        // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉
-        val text = if (shareReceivedCount > 0) "$base\n${shareSummary()}" else base
+        // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉；
+        // 通知状态一段同样常驻附上，两个写入方都带，互不冲掉（自查 🟡6）
+        val text = if (shareReceivedCount > 0) "$base\n${shareSummary()} / ${notifySummary()}"
+            else "$base\n${notifySummary()}"
         tvStatus.text = text
     }
 }
