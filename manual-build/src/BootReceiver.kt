@@ -22,16 +22,16 @@ class BootReceiver : BroadcastReceiver() {
             val enabled = context.getSharedPreferences("muse_float", Context.MODE_PRIVATE)
                 .getBoolean("float_enabled", false)
             if (!enabled) return
+            // 页面拉起交给 FloatService（悬浮窗挂上后试拉 + 可点通知兜底，冷读 🟡3）：
+            // 接收器里直接 startActivity 大概率被 BAL 静默拦下且不抛异常
             val svc = Intent(context, FloatService::class.java)
+                .putExtra("boot_restore", true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(svc)
             } else {
                 context.startService(svc)
             }
-            val act = Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(act)
-            Log.i("MuseFloat", "boot receiver: keepalive restarted (${intent?.action})")
+            Log.i("MuseFloat", "boot receiver: keepalive start requested (${intent?.action})")
         } catch (e: Exception) {
             Log.w("MuseFloat", "boot receiver failed", e)
         }

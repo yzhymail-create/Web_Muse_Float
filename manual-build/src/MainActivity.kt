@@ -128,6 +128,7 @@ class MainActivity : Activity() {
     private var notifyMergeCount = 0
     private var lastNotifyMs = 0L
     private var lastNotifyTimeText = "暂无"
+    private var lastChatSendFailText = ""
 
     // 页面忙等待的截止时间（通话中输入区被替换时用，见 tryFillSharedUrl 的 busy 分支）
     private var busyDeadlineMs = 0L
@@ -1362,6 +1363,15 @@ class MainActivity : Activity() {
             var all = root.querySelectorAll('*');
             for (var i = 0; i < all.length; i++) consider(all[i]);
             }
+            // 包含过滤（冷读 🟡1）：祖先块与后代块同时入选时丢祖先，防同一条提醒
+            // 重复上报、短对话触发 >3 批量守卫整批吞掉；后代文本不够长（拆 span
+            // 时只有标记段、过不了长度门槛）时保留祖先，拆段修复不受影响
+            out = out.filter(function(b) {
+            for (var k = 0; k < out.length; k++) {
+            if (out[k]!== b && b.el.contains(out[k].el) && out[k].text.length > marker.length + 2) return false;
+            }
+            return true;
+            });
             return out;
             }
 
@@ -1418,16 +1428,17 @@ class MainActivity : Activity() {
             function scan(silent, roots) {
             // 清掉已被页面移除的待复查元素（gimi 2026-12-01），免得 pendingLens 滞留
             pendingLens = pendingLens.filter(function(x) { return x.el.isConnected; });
-            // 探活（§5.7）：基线期只记 seen 不应答（历史旧探活不刷屏），基线后新探活
-            // 立即应答并带扫描诊断；不等流式稳定（探活文本完整出现才匹配到全串）
+            // 探活（§5.7）：只按元素去重（冷读 🔴1：原按文本哈希去重，相同文本的
+            // 探活第二次起永不应答）。基线期只把元素标记为历史、不应答（旧探活不
+            // 刷屏）；基线后新元素立即应答并带扫描诊断；不等流式稳定（探活文本
+            // 完整出现才匹配到全串）
+            probeAcked = probeAcked.filter(function(x) { return x.isConnected; });
             var probes = findMarkerBlocks([document.body], PROBE);
             for (var q = 0; q < probes.length; q++) {
             var pb = probes[q];
-            if (seen[hashOf(pb.text)]) continue;
-            seen[hashOf(pb.text)] = true;
-            if (silent || !baselineDone || Date.now() < baselineUntil) continue;
             if (probeAcked.indexOf(pb.el) >= 0) continue;
             probeAcked.push(pb.el);
+            if (silent || !baselineDone || Date.now() < baselineUntil) continue;
             try { bridge.onProbeAck(diagnose(), window.__museCopyToken); } catch (e) {}
             }
             var blocks = findMarkerBlocks(roots, MARKER);
@@ -1720,8 +1731,12 @@ class MainActivity : Activity() {
         sendChatText("【Float回执】监控提醒已弹$statusNote（$time）：$snippet")
     }
 
-    /** 往当前对话自动发一条用户消息（回执/探活应答共用通道）。 */
-    private fun sendChatText(text: String) {
+    /**
+     * 往当前对话自动发一条用户消息（回执/探活应答共用通道）。
+     * 输入框忙（用户正在打字）时 5 秒后重试一次（冷读 🟡2）；失败记进诊断栏，
+     * 不静默丢失——助手侧探活无应答时能从诊断栏看出是"忙"还是"没活"。
+     */
+    private fun sendChatText(text: String, retried: Boolean = false) {
         try {
             if (!::webView.isInitialized) return
             // 输入框/发送按钮查找与 clickSendButton 同口径（冷读 🟡1/🟡2）：
@@ -1793,7 +1808,19 @@ class MainActivity : Activity() {
                   return 'enter';
                 })()
             """.trimIndent()
-            webView.evaluateJavascript(js) { r -> Log.i("MuseFloat", "chat send: $r") }
+            webView.evaluateJavascript(js) { r ->
+                Log.i("MuseFloat", "chat send: $r")
+                val res = (r ?: "").trim('"')
+                if (res == "busy" || res == "no-input" || res == "not-muse") {
+                    val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+                        .format(java.util.Date())
+                    lastChatSendFailText = "回执未发（$res）$t"
+                    updateDiag()
+                    if (res == "busy" && !retried) {
+                        webView.postDelayed({ sendChatText(text, true) }, 5000)
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.w("MuseFloat", "sendChatText failed", e)
         }
@@ -1803,7 +1830,8 @@ class MainActivity : Activity() {
     private fun notifySummary(): String {
         val installed = if (notifyListenerInstalled) "监听已装" else "监听未装"
         val merge = if (notifyMergeCount > 1) "（合并${notifyMergeCount}次）" else ""
-        return "通知:$installed 弹${notifyCount}次$merge 最近$lastNotifyTimeText"
+        val fail = if (lastChatSendFailText.isNotEmpty()) " $lastChatSendFailText" else ""
+        return "通知:$installed 弹${notifyCount}次$merge 最近$lastNotifyTimeText$fail"
     }
 
 
@@ -1956,8 +1984,8 @@ class MainActivity : Activity() {
             !micOk -> "状态：未给麦克风权限，语音通话无法使用"
             !overlayOk -> "状态：未开悬浮窗权限"
             FloatService.isRunning -> "状态：悬浮窗运行中，切 App 通话不断"
-            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，点“开悬浮窗”重新开启"
-            else -> "状态：就绪，点“开悬浮窗”开始保活"
+            FloatService.startFailed || floatEnabledPref() -> "状态：保活已被系统停掉，重开 Float 自动恢复"
+            else -> "状态：就绪，打开 Float 自动保活"
         }
         // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉；
         // 通知状态一段同样常驻附上，两个写入方都带，互不冲掉（自查 🟡6）
