@@ -15,7 +15,8 @@ import kotlin.math.abs
  * 悬浮窗管理：用 WindowManager 在所有应用上层挂一个小窗。
  *
  * 两种状态：
- * - 收起：64dp 小圆钮（显示字母 M），点一下展开，拖动可以移动位置。
+ * - 收起：64dp 小圆钮（显示字母 M），点一下回到 Muse（全屏对话页），
+ *   按住约 0.5 秒展开控制条，拖动可以移动位置。
  * - 展开：控制条——“回到 Muse”（回到全屏）/“收起”/“关闭”（停服务、撤悬浮窗）。
  *
  * 关键参数：
@@ -50,6 +51,15 @@ class FloatWindowManager(private val context: Context) {
     private var downParamsY = 0
     private var dragging = false
 
+    // 点按与长按：点一下 = 回到 Muse；按住约 0.5 秒 = 展开控制条。
+    // 拖动（移动 >10px）取消长按计时。
+    private var longPressRunnable: Runnable? = null
+    private var longPressed = false
+
+    // 展开前圆钮的横坐标：控制条比圆钮宽，靠右时要把窗口左移才能整条显示；
+    // 收起时把圆钮放回原来的横坐标。-1 = 没在展开状态。
+    private var ballXBeforeExpand = -1
+
     /**
      * 显示悬浮窗（默认收起状态）。
      * 返回 false = 没挂上（如悬浮窗权限被撤销时 addView 抛 BadTokenException），
@@ -60,23 +70,26 @@ class FloatWindowManager(private val context: Context) {
         rootView = inflater.inflate(R.layout.float_window, null)
         collapsedView = rootView?.findViewById(R.id.float_collapsed)
         expandedView = rootView?.findViewById(R.id.float_expanded)
+        // 刚 inflate 出来的布局永远是收起状态，标志必须跟着复位。
+        // 不复位会出死锁：上次展开着 hide()（比如点了“回到 Muse”回主界面），
+        // expanded 还留着 true，下次 show() 球看着是收起、标志却是展开，
+        // 点球时 !expanded 为假，什么都不做，球彻底没反应（2026-12-07 用户报的 bug）。
+        expanded = false
+        ballXBeforeExpand = -1
 
         // 展开状态下的三个按钮
         expandedView?.findViewById<Button>(R.id.btn_back)?.setOnClickListener {
-            // 回到全屏主界面。
-            // 有悬浮窗权限的应用，允许从后台启动 Activity（系统白名单之一），
-            // 所以这里从服务里启动 Activity 不会被 Android 10+ 的后台启动限制拦住。
-            val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            }
-            context.startActivity(intent)
+            openMainActivity()
         }
         expandedView?.findViewById<Button>(R.id.btn_collapse)?.setOnClickListener { collapse() }
         expandedView?.findViewById<Button>(R.id.btn_close)?.setOnClickListener {
             context.stopService(Intent(context, FloatService::class.java))
         }
 
-        // 拖动 + 点按（点按 = 没拖动的一次按下抬起）
+        // 拖动 + 点按 + 长按（点按 = 没拖动、没按住的一次按下抬起）
+        // - 点一下：收起状态 = 回到 Muse；展开状态 = 不动（按钮自己处理点按）
+        // - 按住约 0.5 秒不动：展开控制条（回到 Muse / 收起 / 关闭）
+        // - 拖动：移动悬浮窗，抬手记住位置
         rootView?.setOnTouchListener { _, event ->
             val p = params ?: return@setOnTouchListener false
             when (event.action) {
@@ -86,12 +99,23 @@ class FloatWindowManager(private val context: Context) {
                     downParamsX = p.x
                     downParamsY = p.y
                     dragging = false
+                    longPressed = false
+                    longPressRunnable = Runnable {
+                        if (!dragging) {
+                            longPressed = true
+                            expand()
+                        }
+                    }
+                    rootView?.postDelayed(longPressRunnable, 500)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downX).toInt()
                     val dy = (event.rawY - downY).toInt()
-                    if (!dragging && (abs(dx) > 10 || abs(dy) > 10)) dragging = true
+                    if (!dragging && (abs(dx) > 10 || abs(dy) > 10)) {
+                        dragging = true
+                        longPressRunnable?.let { rootView?.removeCallbacks(it) }
+                    }
                     if (dragging) {
                         p.x = downParamsX + dx
                         p.y = downParamsY + dy
@@ -100,13 +124,20 @@ class FloatWindowManager(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    longPressRunnable?.let { rootView?.removeCallbacks(it) }
                     if (dragging) {
                         // 拖完记住位置，下次打开还在原处
                         savePosition(p.x, p.y)
-                    } else if (!expanded) {
-                        // 收起状态下点一下 = 展开
-                        expand()
+                    } else if (!longPressed && !expanded) {
+                        // 收起状态下点一下 = 回到 Muse
+                        openMainActivity()
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    longPressRunnable?.let { rootView?.removeCallbacks(it) }
+                    dragging = false
+                    longPressed = false
                     true
                 }
                 else -> false
@@ -151,8 +182,23 @@ class FloatWindowManager(private val context: Context) {
         return true
     }
 
+    /** 回到全屏主界面（球点按与展开条里的“回到 Muse”同一个动作，只定义一次）。
+     * 有悬浮窗权限的应用，允许从后台启动 Activity（系统白名单之一），
+     * 所以这里从服务里启动 Activity 不会被 Android 10+ 的后台启动限制拦住。 */
+    private fun openMainActivity() {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        }
+        context.startActivity(intent)
+    }
+
     /** 撤掉悬浮窗 */
     fun hide() {
+        longPressRunnable?.let { rootView?.removeCallbacks(it) }
+        longPressRunnable = null
+        longPressed = false
+        expanded = false
+        ballXBeforeExpand = -1
         rootView?.let {
             try {
                 windowManager.removeView(it)
@@ -171,9 +217,24 @@ class FloatWindowManager(private val context: Context) {
     fun expand() {
         if (!isShowing) return
         expanded = true
+        val p = params ?: return
+        if (ballXBeforeExpand < 0) ballXBeforeExpand = p.x
         collapsedView?.visibility = View.GONE
         expandedView?.visibility = View.VISIBLE
         windowManager.updateViewLayout(rootView, params)
+        // 控制条比圆钮宽得多：球在屏幕右侧（默认位置就在右侧）时，条会伸出右边缘，
+        // “回到 Muse”按钮落在屏幕外，用户点球只见球消失、不见按钮。
+        // 等布局完量一下实际宽度，把窗口左缘夹回屏幕内，整条都看得见。
+        rootView?.post {
+            val pp = params ?: return@post
+            val w = rootView?.width ?: 0
+            if (w <= 0) return@post
+            val maxX = (context.resources.displayMetrics.widthPixels - w).coerceAtLeast(0)
+            if (pp.x > maxX) {
+                pp.x = maxX
+                windowManager.updateViewLayout(rootView, pp)
+            }
+        }
     }
 
     /** 收起成小圆钮 */
@@ -182,6 +243,12 @@ class FloatWindowManager(private val context: Context) {
         expanded = false
         collapsedView?.visibility = View.VISIBLE
         expandedView?.visibility = View.GONE
+        val p = params
+        if (p != null && ballXBeforeExpand >= 0) {
+            // 圆钮放回展开前的横坐标，不留在控制条的左缘
+            p.x = ballXBeforeExpand
+            ballXBeforeExpand = -1
+        }
         windowManager.updateViewLayout(rootView, params)
     }
 

@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -33,6 +35,11 @@ class FloatService : Service() {
         const val CHANNEL_ID = "muse_float_keepalive"
         const val NOTIF_ID = 1
 
+        /** MainActivity 前后台切换时调悬浮窗显隐：进前台藏球、出前台现球。只管窗，不管服务。 */
+        const val ACTION_SET_FLOAT_VISIBLE = "com.ian.musefloat.SET_FLOAT_VISIBLE"
+        const val EXTRA_FLOAT_VISIBLE = "float_visible"
+
+
         /** 供 MainActivity 刷新按钮文字用（只反映本进程内的状态） */
         @Volatile
         var isRunning = false
@@ -48,6 +55,16 @@ class FloatService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var floatWindow: FloatWindowManager
+    // 悬浮球显隐接收器（2026-12-07）：MainActivity 前后台切换时发广播调显隐。
+    private val floatVisibilityReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_SET_FLOAT_VISIBLE) return
+            if (!::floatWindow.isInitialized) return
+            if (intent.getBooleanExtra(EXTRA_FLOAT_VISIBLE, true)) floatWindow.show()
+            else floatWindow.hide()
+        }
+    }
+
 
     override fun onCreate() {
         super.onCreate()
@@ -93,7 +110,28 @@ class FloatService : Service() {
             stopSelf()
             return
         }
+
+        // 4. 悬浮球显隐接收器（2026-12-07）：MainActivity 前后台切换时发广播调显隐。
+        //    用广播不用 startService——服务停了 startService 会把它拉起来，广播没人收就丢掉。
+        registerFloatVisibilityReceiver()
     }
+
+    // 注册悬浮球显隐接收器。API 33+ 必须声明不导出；低版本没这个重载，走两参版
+    //（发送方限定了本包名，别的 App 发不进来）。
+    @Suppress("UnspecifiedRegisterReceiverFlag")
+    private fun registerFloatVisibilityReceiver() {
+        val filter = IntentFilter(ACTION_SET_FLOAT_VISIBLE)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(floatVisibilityReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(floatVisibilityReceiver, filter)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("MuseFloat", "register float visibility receiver failed", e)
+        }
+    }
+
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 开机恢复（§5.8，冷读 🟡3）：悬浮窗已挂上后试拉页面（有可见悬浮窗时
@@ -135,6 +173,11 @@ class FloatService : Service() {
     }
 
     override fun onDestroy() {
+        try {
+            unregisterReceiver(floatVisibilityReceiver)
+        } catch (_: Exception) {
+            // 没注册过（如 onCreate 在注册前就失败返回），忽略
+        }
         if (::floatWindow.isInitialized) floatWindow.hide()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 主界面：顶栏（悬浮窗开关 + 刷新 + 状态）+ 全屏 WebView -->
+<!-- 主界面：顶栏（悬浮窗开关 + 刷新 + 状态按钮，点开弹窗看状态全文）+ 全屏 WebView -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -24,14 +24,11 @@
             android:layout_height="wrap_content"
             android:text="刷新" />
 
-        <TextView
-            android:id="@+id/tv_status"
-            android:layout_width="0dp"
+        <Button
+            android:id="@+id/btn_status"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:paddingStart="8dp"
-            android:text="状态：就绪"
-            android:textSize="13sp" />
+            android:text="状态" />
     </LinearLayout>
 
     <WebView

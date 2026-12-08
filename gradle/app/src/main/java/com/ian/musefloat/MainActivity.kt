@@ -25,17 +25,19 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
@@ -68,7 +70,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var btnFloat: Button
     private lateinit var btnReload: Button
-    private lateinit var tvStatus: TextView
+    // 状态信息改隐藏式（2026-12-07）：顶栏只留一个“状态”小按钮，点开弹窗看全文；
+    // 两处写入方（updateStatus / updateDiag）只更新这里的缓存，弹窗打开时读它，
+    // 打开期间有新内容就直接刷新弹窗里的文字。
+    private var statusText = "状态：就绪"
+    // 长按菜单探针回传（见 injectMenuProbe）：JS 在真机上找到菜单结构后经
+    // console 发回，存在这里，点“状态”弹窗能看到；空着就是还没遇到过长按菜单。
+    private var menuReport = ""
+    private var statusDialog: AlertDialog? = null
+    // 文件选择（2026-12-07）：网页 <input type=file>（输入框 + 号）没接就点着没反应，
+    // WebChromeClient.onShowFileChooser 必须自己接系统选择器再把结果回传给网页。
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
 
     // 分享待发送队列（ShareActivity 入队，进程被杀也不丢）
     private lateinit var shareQueue: ShareQueue
@@ -89,8 +101,8 @@ class MainActivity : AppCompatActivity() {
     // 诊断记录：每一步结果写进状态栏，用户试一次就能看出卡在哪（不再瞎猜 DOM）
     private var diagFill = "未填"
     private var diagSend = "未发"
-    // 分享结果计数（诊断栏常驻显示）：收到/成功/失败各几次 + 最近一次结果，
-    // 让用户随时能看到自己发了几次、成没成；每一次分享都必须有明确反馈，绝不静默
+    // 分享结果计数（状态弹窗里显示）：收到/成功/失败各几次 + 最近一次结果，
+    // 点开状态弹窗就能看到自己发了几次、成没成；每一次分享都必须有明确反馈，绝不静默
     private var shareReceivedCount = 0
     private var shareSentCount = 0
     private var shareFailedCount = 0
@@ -118,6 +130,21 @@ class MainActivity : AppCompatActivity() {
     // 通知监听 JS 是否已注入成功（诊断栏显示，锚点失效时一眼能看出来）
     @Volatile
     private var notifyListenerInstalled = false
+    // 原生侧周期扫描触发（2026-12-01）：页面 JS 定时器/mutation 被节流时兜底，
+    // 每 15 秒直接调页面 scan；进程存活期间一直跑（前台服务保活）
+    private val notifyScanHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val notifyScanTicker = object : Runnable {
+        override fun run() {
+            try {
+                if (notifyListenerInstalled && isMusePageUrl(currentPageUrl)) {
+                    webView.evaluateJavascript("window.__museNotifyScan && window.__museNotifyScan()") { }
+                }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "notify scan tick failed", e)
+            }
+            notifyScanHandler.postDelayed(this, 15_000)
+        }
+    }
     // 已弹通知计数 + 最近一次时间（诊断栏留痕）；30 秒限流窗口内合并的条数
     private var notifyCount = 0
     private var notifyMergeCount = 0
@@ -142,6 +169,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var requestMicPermission: ActivityResultLauncher<String>
     private lateinit var requestNotificationPermission: ActivityResultLauncher<String>
+    private lateinit var filePickerLauncher: ActivityResultLauncher<Intent>
 
     // 返回键：网页能回退就回退网页，退到头了才退出
     private val backCallback = object : OnBackPressedCallback(true) {
@@ -162,11 +190,13 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webview)
         btnFloat = findViewById(R.id.btn_float)
         btnReload = findViewById(R.id.btn_reload)
-        tvStatus = findViewById(R.id.tv_status)
+        findViewById<Button>(R.id.btn_status).setOnClickListener { showStatusDialog() }
 
         // 监控提醒的通知渠道先建好（幂等，重复调无副作用）：
         // 渠道独立于保活渠道，保活是 IMPORTANCE_LOW 不弹窗，监控提醒要弹横幅
         createMonitorChannel()
+        // 周期扫描触发启动（见 notifyScanTicker）
+        notifyScanHandler.postDelayed(notifyScanTicker, 15_000)
 
         onBackPressedDispatcher.addCallback(this, backCallback)
 
@@ -192,6 +222,15 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermission = registerForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { updateStatus() }
+        filePickerLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            // 用户取消也会走到这里：parseResult 在取消时返回 null，必须回传 null，
+            // 否则网页的 input 一直挂着等结果。
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            fileChooserCallback?.onReceiveValue(uris)
+            fileChooserCallback = null
+        }
 
         setupWebView()
         webView.loadUrl(MUSE_URL)
@@ -610,12 +649,12 @@ class MainActivity : AppCompatActivity() {
     private fun shareSummary(): String =
         "分享：收到$shareReceivedCount 成功$shareSentCount 跳过$shareSkippedCount 失败$shareFailedCount / 最近：$lastShareResult"
 
-    /** 把诊断结果写进状态栏，方便用户截图/口述告诉我卡在哪一步。 */
+    /** 把诊断结果写进状态缓存（点“状态”弹窗看），方便用户截图/口述告诉我卡在哪一步。 */
     private fun updateDiag() {
-        if (::tvStatus.isInitialized) {
-            val pauseNote = if (shareQueuePaused) " / 队列暂停中" else ""
-            tvStatus.text = "${shareSummary()} / $diagFill / $diagSend$pauseNote / ${notifySummary()}"
-        }
+        val pauseNote = if (shareQueuePaused) " / 队列暂停中" else ""
+        statusText = "${shareSummary()} / $diagFill / $diagSend$pauseNote / ${notifySummary()}" +
+            (if (menuReport.isNotEmpty()) "\n长按菜单：$menuReport" else "")
+        statusDialog?.setMessage(statusText)
     }
 
     /**
@@ -931,6 +970,10 @@ class MainActivity : AppCompatActivity() {
                 processShareQueue()
                 // 注入复制接管 JS（只对 muse.ai 页面，见 injectCopyHook）
                 injectCopyHook(url)
+                // 注入放开文字选中 CSS（只对 muse.ai 页面，见 injectTextSelection）
+                injectTextSelection(url)
+                // 注入长按菜单探针 + 选区期间藏菜单（只对 muse.ai 页面，见 injectMenuProbe）
+                injectMenuProbe(url)
                 // 注入监控通知监听 JS（只对 muse.ai 页面，见 injectNotifyListener）
                 injectNotifyListener(url)
             }
@@ -1006,6 +1049,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                // 长按菜单探针回传（见 injectMenuProbe）：JS 在真机上找到菜单结构后
+                // console.log 一行 "[MUSE_MENU] ..."；只收这个标记，别的不动，
+                // 收到就刷新状态栏，用户点“状态”能看到。返回 false，让它同时进 logcat。
+                val text = message.message() ?: ""
+                if (text.startsWith("[MUSE_MENU] ")) {
+                    menuReport = text.removePrefix("[MUSE_MENU] ")
+                    updateDiag()
+                }
+                return false
+            }
+
             override fun onPermissionRequest(request: PermissionRequest) {
                 // 网页（WebRTC getUserMedia）申请麦克风/摄像头。
                 // 注意：WebView 默认是全部拒绝，不重写这个方法，网页永远拿不到麦克风。
@@ -1039,6 +1094,32 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPermissionRequestCanceled(request: PermissionRequest) {
                 if (pendingPermissionRequest == request) pendingPermissionRequest = null
+            }
+            // 文件选择：输入框 + 号点的就是网页的 <input type=file>。WebView 默认
+            // 不提供选择器，不重写这里点了没反应。只在 muse.ai 页面接，别的页面
+            // 一律不接（返回 false，走默认行为）；拍照直传（capture）不在本次范围，
+            // 用户在选择器里仍可从相册/文件里挑。
+            override fun onShowFileChooser(
+                view: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: WebChromeClient.FileChooserParams
+            ): Boolean {
+                if (!isMusePageUrl(view?.url)) return false
+                // 同一时间只允许一个待回传：先把上一个未完成的取消掉，免得网页挂着。
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = filePathCallback
+                val acceptTypes = fileChooserParams.acceptTypes.filter { it.isNotEmpty() }
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = acceptTypes.firstOrNull() ?: "*/*"
+                    if (acceptTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                    putExtra(
+                        Intent.EXTRA_ALLOW_MULTIPLE,
+                        fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                    )
+                }
+                filePickerLauncher.launch(Intent.createChooser(intent, "选择文件"))
+                return true
             }
         }
     }
@@ -1270,6 +1351,319 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 放开文字选中（2026-12-07）：muse.ai 页面把消息气泡设了 user-select:none，
+     * 长按只出整条复制的菜单，选不了一部分文字。注入一段 CSS 强制放开选中，
+     * 让长按能出原生选区手柄、拖着选一段再复制；页面的长按菜单本身不动。
+     *
+     * 只对 muse.ai 页面注入（同 injectCopyHook）；幂等，重复注入无副作用。
+     * 已知边界：若页面自己的长按处理抢先把手势吃掉，这段 CSS 可能还不够，
+     * 需真机验证；那时再议是否动页面的长按监听。
+     */
+    private fun injectTextSelection(url: String?) {
+        if (!isMusePageUrl(url)) return
+        val js = """
+            (function() {
+              if (window.__museSelectInstalled) return 'installed';
+              window.__museSelectInstalled = true;
+              var s = document.createElement('style');
+              s.id = 'muse-float-select';
+              s.textContent = '*{-webkit-user-select:text !important;user-select:text !important;-webkit-touch-callout:default !important}';
+              (document.head || document.documentElement).appendChild(s);
+              return 'installed';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            Log.i("MuseFloat", "text selection inject: $result")
+        }
+    }
+
+    /**
+     * 长按菜单探针 + 恢复原生选词（2026-12-07）：
+     * 长按消息时 muse.ai 页面自己弹长按菜单（回复/复制/共享页面），还把选区扩成
+     * 整条消息，手柄跑到消息两头，用户没法只选其中一段。
+     * 标准做法（WhatsApp / Telegram / iOS 信息）：长按先选中手指按的那个词，
+     * 手柄出现，用户拖手柄扩到任意范围——想圈一段就圈一段，想全选就拖到头，
+     * 菜单和选区同时在，什么都不拦。拦全选是错的（拿走全选是为解一个问题
+     * 造另一个问题），藏菜单也只是治盖住。
+     * 本探针什么都不拦：长按一开始先把原生选中的词记下来（锚点），等页面的
+     * 处理跑完、发现选区被扩成整条了，就把词放回去当起点；手指移动时菜单
+     * 暂避（抬手就回来，回复/复制/分享还在）。选区结构经 console 送回状态栏。
+     * 定位不靠 class 名（可能是哈希）：按菜单里的文字“共享页面”找叶子节点
+     * （验兄弟项回复+复制防误认），再往上找 fixed/absolute 的浮层当面板；
+     * 遮罩只在菜单附近找，且绝不藏包含选区的元素。只对 muse.ai 页面注入
+     * （同 injectTextSelection）；幂等，重复注入无副作用。
+     * JS 独立文件留痕：~/workspace/muse-float-notify-research/menu_probe.js
+     * （改 JS 先改该文件过 node --check，本机无 node 时用 bun build 代检，
+     * 再同步嵌入此处）。
+     */
+    private fun injectMenuProbe(url: String?) {
+        if (!isMusePageUrl(url)) return
+        val js = """
+// 长按菜单探针 + 恢复原生选词（2026-12-07）
+// 背景：长按消息时 muse.ai 页面自己弹长按菜单（回复/复制/共享页面），
+// 还把选区扩成整条消息，手柄跑到消息两头，用户没法只选其中一段。
+// 之前两版走偏了：藏菜单治的是盖住，拦全选更是错的——拦全选等于
+// 拿走“全选”，为解一个问题造另一个问题。
+// 标准做法（WhatsApp / Telegram / iOS 信息的做法）：长按先选中手指按的
+// 那个词，手柄出现，用户拖手柄扩到任意范围——想圈一段就圈一段，
+// 想全选就拖到头，菜单和选区同时在，什么都不拦。
+// 机制（已查实）：WebView 长按时原生选词和页面的 contextmenu 是同时发生的，
+// contextmenu 的 preventDefault 只取消菜单默认动作，拦不住已经开始的选区；
+// 是页面自己的长按处理把选区扩成整条消息。
+// 所以本探针什么都不拦：长按一开始先把原生选中的词记下来（锚点），
+// 等页面的处理跑完、发现选区被扩成整条了，就把词放回去当起点；
+// 菜单照常弹、全选照常用（原生工具栏全选、菜单复制、拖手柄到头都还在）。
+// 手指拖动时菜单暂避（只在移动期间藏，抬手就回来，回复/复制/分享还在）。
+// 只对 muse.ai 页面注入；幂等。正常页面（页面不扩选区）探针不做任何事。
+// 已知边界：菜单若在 Shadow DOM 里或文案不是中文，探针会报 menu: not found。
+(function() {
+  if (window.__museMenuProbeInstalled) return 'installed';
+  window.__museMenuProbeInstalled = true;
+
+  var MARKER = '[MUSE_MENU] ';
+  var hidden = [];
+  var lastScan = 0;
+
+  // --- 锚点：长按一开始原生选中的词 ---
+  var anchor = null;      // 克隆的 Range
+  var anchorText = '';
+  var restored = false;   // 每轮触摸只恢复一次
+  var dragging = false;   // 手指正在移动（拖手柄或滚动）
+  var menuHiddenTouch = false; // 本轮触摸已因移动藏过菜单
+
+  function describe(el) {
+    var cs = window.getComputedStyle(el);
+    var r = el.getBoundingClientRect();
+    var cls = '';
+    try { cls = String(el.className || '').split(/\s+/).join('.'); } catch (e) { cls = ''; }
+    if (cls === '[object SVGAnimatedString]') cls = '';
+    return el.tagName.toLowerCase() + (cls ? '.' + cls : '') +
+      ' pos=' + cs.position +
+      ' rect=' + Math.round(r.left) + ',' + Math.round(r.top) +
+      ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
+  }
+
+  function menuHasSiblings(leaf) {
+    // 菜单里 回复/复制/共享页面 在一起；历史消息正文就算提到“共享页面”，
+    // 附近 3 层内也不会有个短文本祖先同时含“回复”和“复制”。
+    var el = leaf;
+    for (var n = 0; n < 3 && el && el !== document.body; n++) {
+      el = el.parentElement;
+      if (!el) break;
+      var text = (el.textContent || '').trim();
+      if (text.length < 100 && text.indexOf('回复') >= 0 && text.indexOf('复制') >= 0) return true;
+    }
+    return false;
+  }
+
+  function findMenuLeaf() {
+    var all = document.querySelectorAll('body *');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el.children.length === 0 && el.textContent.trim() === '共享页面' && menuHasSiblings(el)) return el;
+    }
+    return null;
+  }
+
+  function panelOf(leaf) {
+    var el = leaf;
+    for (var n = 0; n < 6 && el && el !== document.body; n++) {
+      el = el.parentElement;
+      if (!el) break;
+      var cs = window.getComputedStyle(el);
+      var r = el.getBoundingClientRect();
+      if ((cs.position === 'fixed' || cs.position === 'absolute') &&
+          r.width > 0 && r.width < window.innerWidth &&
+          r.height > 0 && r.height < window.innerHeight) return el;
+    }
+    return null;
+  }
+
+  function isBackdropCandidate(e, anchorNode) {
+    if (anchorNode && e.contains(anchorNode)) return false;
+    var cs = window.getComputedStyle(e);
+    var r = e.getBoundingClientRect();
+    if (cs.position !== 'fixed') return false;
+    if (r.width < window.innerWidth * 0.9 || r.height < window.innerHeight * 0.9) return false;
+    return true;
+  }
+
+  function findBackdrop(panel) {
+    if (!panel) return null;
+    var sel = window.getSelection();
+    var anchorNode = sel ? sel.anchorNode : null;
+    // (a) 面板的祖先（≤3 层）：遮罩容器本身可能就是面板的父级（全屏 fixed，
+    //     点它关菜单）。锚点守卫保证不含选区文字，绝不会是消息列表根节点。
+    var el = panel;
+    for (var n = 0; n < 3 && el && el !== document.body; n++) {
+      el = el.parentElement;
+      if (!el) break;
+      if (isBackdropCandidate(el, anchorNode)) return el;
+    }
+    // (b) 面板及其父级的兄弟：常见的独立遮罩 div。须无自己的文字
+    //     （真遮罩是空 div），防把带文字的全屏业务层（图片预览、Loading）当遮罩。
+    var scopes = [];
+    if (panel.parentElement) scopes.push(panel.parentElement);
+    if (panel.parentElement && panel.parentElement.parentElement) scopes.push(panel.parentElement.parentElement);
+    for (var s = 0; s < scopes.length; s++) {
+      var kids = scopes[s].children;
+      for (var i = 0; i < kids.length; i++) {
+        var e = kids[i];
+        if (e === panel) continue;
+        if (e.contains(panel)) continue;
+        if ((e.textContent || '').trim() !== '') continue;
+        if (isBackdropCandidate(e, anchorNode)) return e;
+      }
+    }
+    return null;
+  }
+
+  function snapshot() {
+    var leaf = findMenuLeaf();
+    if (!leaf) return 'menu: not found';
+    var lines = ['leaf: ' + describe(leaf)];
+    var a = leaf.parentElement;
+    var n = 0;
+    while (a && a !== document.body && n < 3) {
+      lines.push('up' + (n + 1) + ': ' + describe(a));
+      a = a.parentElement;
+      n++;
+    }
+    var panel = panelOf(leaf);
+    lines.push('panel: ' + (panel ? describe(panel) : 'not found in 6 levels'));
+    var backdrop = findBackdrop(panel);
+    if (backdrop) lines.push('backdrop: ' + describe(backdrop));
+    return lines.join(' | ');
+  }
+
+  function hideOne(el) {
+    for (var i = 0; i < hidden.length; i++) {
+      if (hidden[i].el === el) return;
+    }
+    hidden.push({ el: el, display: el.style.display });
+    el.style.display = 'none';
+  }
+
+  function restoreMenu() {
+    for (var i = 0; i < hidden.length; i++) {
+      try { hidden[i].el.style.display = hidden[i].display; } catch (e) {}
+    }
+    hidden = [];
+  }
+
+  function recordAnchor() {
+    // 只记长按一开始原生选中的词：选区小（≤40 字）且手指还没移动。
+    // 页面的整条全选很大，成不了锚点；拖手柄时手指在动，也不记，
+    // 否则恢复会跟用户正在拖的选区打架。
+    if (anchor || dragging) return;
+    try {
+      var sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      var text = sel.toString();
+      if (text.length === 0 || text.length > 40) return;
+      anchor = sel.getRangeAt(0).cloneRange();
+      anchorText = text;
+    } catch (e) {}
+  }
+
+  function maybeRestore() {
+    // 只 undo 页面的扩选：当前选区比锚点的词长得多，才把词放回去当起点。
+    // 用户正在拖手柄、已经恢复过、或页面根本没扩选区时，什么都不做。
+    if (!anchor || restored || dragging) return;
+    try {
+      var sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      if (sel.toString().length > anchorText.length + 20) {
+        sel.removeAllRanges();
+        sel.addRange(anchor);
+        restored = true;
+      }
+    } catch (e) {}
+  }
+
+  function scheduleRestore() {
+    setTimeout(maybeRestore, 0);
+    setTimeout(maybeRestore, 600);
+  }
+
+  function onSel() {
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed) {
+      recordAnchor();
+      var now = Date.now();
+      if (now - lastScan >= 500) {
+        lastScan = now;
+        var snap = snapshot();
+        if (snap !== window.__museMenuLast) {
+          window.__museMenuLast = snap;
+          window.__museMenuReport = snap;
+          try { console.log(MARKER + snap); } catch (e) {}
+        }
+      }
+      // 选区突然变大（页面扩选了），约一下恢复；拖手柄时的变化由守卫挡住。
+      if (anchor && sel.toString().length > anchorText.length + 20) scheduleRestore();
+    } else {
+      anchor = null;
+      anchorText = '';
+      restored = false;
+    }
+  }
+
+  document.addEventListener('selectionchange', onSel);
+
+  document.addEventListener('contextmenu', function() {
+    // 捕获阶段：比页面自己的长按处理先跑。原生选词这时已经在了，
+    // 先记下来；不 preventDefault、不 stopPropagation：菜单照常弹。
+    recordAnchor();
+    scheduleRestore();
+  }, true);
+
+  document.addEventListener('touchstart', function() {
+    dragging = false;
+    menuHiddenTouch = false;
+    anchor = null;
+    anchorText = '';
+    restored = false;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function() {
+    dragging = true;
+    // 手指移动且有选区（拖手柄或滚动）时，菜单暂避，免得手指去抓手柄
+    // 先碰到菜单；每轮触摸只找一次，免得每动一下都全文档扫。
+    if (menuHiddenTouch) return;
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return;
+    var leaf = findMenuLeaf();
+    if (!leaf) return;
+    var panel = panelOf(leaf);
+    if (!panel) return;
+    hideOne(panel);
+    var backdrop = findBackdrop(panel);
+    if (backdrop) hideOne(backdrop);
+    menuHiddenTouch = true;
+  }, { passive: true });
+
+  document.addEventListener('touchend', function() {
+    dragging = false;
+    menuHiddenTouch = false;
+    // 抬手了：选区还在就把菜单请回来（回复/复制/分享还能点）；
+    // 选区已清就别动菜单，让页面自己处理。
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed) restoreMenu();
+    setTimeout(maybeRestore, 300);
+  }, { passive: true });
+
+  return 'installed';
+})()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { result ->
+            Log.i("MuseFloat", "menu probe inject: $result")
+        }
+    }
+
+
+
+    /**
      * 注入监控通知监听 JS（工程技术描述 §3.1/§3.2/§4.1）：
      * MutationObserver 盯页面 DOM，发现以【监控提醒】开头的新助手消息，
      * 经桥调 onMonitorMessage 弹系统通知；普通回复不带标记、永远不弹。
@@ -1326,6 +1720,8 @@ class MainActivity : AppCompatActivity() {
             var lastScanInfo = '无';
             // 防抖最长等待起点（活跃对话里防抖被一直重置会饿死判定）
             var firstMutAt = 0;
+            // 基线 arm 起点（基线完成必须有上限，见 armBaseline）
+            var baselineArmStart = 0;
 
             function hashOf(s) {
             var h = 5381;
@@ -1454,11 +1850,15 @@ class MainActivity : AppCompatActivity() {
             // 完整出现才匹配到全串）
             probeAcked = probeAcked.filter(function(x) { return x.isConnected; });
             var probes = findMarkerBlocks([document.body], PROBE);
+            // 基线期不消费探活元素（2026-12-01 故障修复）：原代码先记 acked 再判基线，
+            // 基线期到达的探活被永久吞掉、之后永不应答。改为基线完成后才消费，
+            // 一批未应答探活只应答一次（带最新诊断）
+            var unacked = [];
             for (var q = 0; q < probes.length; q++) {
-            var pb = probes[q];
-            if (probeAcked.indexOf(pb.el) >= 0) continue;
-            probeAcked.push(pb.el);
-            if (silent || !baselineDone || Date.now() < baselineUntil) continue;
+            if (probeAcked.indexOf(probes[q].el) < 0) unacked.push(probes[q]);
+            }
+            if (unacked.length && !silent && baselineDone && Date.now() >= baselineUntil) {
+            for (var w = 0; w < unacked.length; w++) probeAcked.push(unacked[w].el);
             try { bridge.onProbeAck(diagnose(), window.__museCopyToken); } catch (e) {}
             }
             if (Object.keys(pendingTexts).length > 50) pendingTexts = {};
@@ -1542,9 +1942,21 @@ class MainActivity : AppCompatActivity() {
 
             function armBaseline() {
             // DOM 连续 1.5 秒无变动才建基线（gimi #3 并入 🔴1）：每次有变动就重新计时，
-            // 不靠固定延时猜渲染完成
+            // 不靠固定延时猜渲染完成。
+            // 但必须有上限（2026-12-01 真机故障根因）：活跃对话里 mutation 不断，
+            // 1.5 秒安静永远等不到，基线永不完成、普通扫描永不运行，新消息全被吞。
+            // 首次 arm 起最多 8 秒强制完成基线。
+            if (!baselineArmStart) baselineArmStart = Date.now();
+            if (Date.now() - baselineArmStart > 8000) {
+            if (baselineTimer) clearTimeout(baselineTimer);
+            baselineArmStart = 0;
+            if (document.body) scan(true, [document.body]);
+            baselineDone = true;
+            return;
+            }
             if (baselineTimer) clearTimeout(baselineTimer);
             baselineTimer = setTimeout(function() {
+            baselineArmStart = 0;
             if (document.body) scan(true, [document.body]);
             baselineDone = true;
             }, 1500);
@@ -1558,6 +1970,7 @@ class MainActivity : AppCompatActivity() {
             if (location.pathname !== lastPath) {
             lastPath = location.pathname;
             baselineDone = false;
+            baselineArmStart = 0;
             baselineUntil = Date.now() + 5000;
             armBaseline();
             return;
@@ -1607,6 +2020,9 @@ class MainActivity : AppCompatActivity() {
             // 用 armBaseline 而非裸 setTimeout（gimi 2026-12-01）：裸定时器会在切对话
             // 重置基线后强行置 baselineDone，破坏基线期；armBaseline 只在 DOM 安静
             // 1.5 秒时完成，baselineUntil 5 秒窗口在 scan 里继续兜底
+            // 原生侧周期触发入口（2026-12-01）：页面 mutation/定时器被节流时，
+            // 原生每 15 秒直接调一次 scan，不依赖页面自身计时器存活
+            window.__museNotifyScan = function() { if (document.body) scan(false, [document.body]); };
             armBaseline();
             return 'installed';
             })()
@@ -2005,9 +2421,37 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("muse_float", MODE_PRIVATE)
             .getBoolean("float_enabled", false)
 
+    /**
+     * 悬浮球显隐（2026-12-07）：球是系统悬浮窗，盖在 WebView 上层还吃触摸，
+     * 停在选区手柄上就拖不动选区。发广播让服务调显隐——不用 startService，
+     * 服务停了 startService 会把它拉起来，广播没人收就丢掉，不会复活服务。
+     */
+    private fun setFloatVisible(visible: Boolean) {
+        try {
+            val intent = Intent(FloatService.ACTION_SET_FLOAT_VISIBLE).apply {
+                setPackage(packageName)
+                putExtra(FloatService.EXTRA_FLOAT_VISIBLE, visible)
+            }
+            sendBroadcast(intent)
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "set float visible failed", e)
+        }
+    }
+
+    // 服务启动是异步的：onResume 时服务可能还没跑起来，1 秒后补一次藏球，
+    // 免得球在首屏一直盖着 WebView；切后台/销毁时撤掉（见 onPause）。
+    private val hideFloatRetry = Runnable {
+        if (isForeground) setFloatVisible(false)
+    }
+
+
     override fun onResume() {
         super.onResume()
         isForeground = true
+        // 回到前台：悬浮球藏起来——球盖在 WebView 上层还吃触摸，停在选区手柄上
+        // 就拖不动选区；人在 App 里时球没用，切后台时再现（见 onPause）。
+        setFloatVisible(false)
+        webView.postDelayed(hideFloatRetry, 1000)
         // 回到前台：撤掉监控提醒通知、合并计数清零（§5.2）
         try {
             getSystemService(NotificationManager::class.java).cancel(MONITOR_NOTIF_ID)
@@ -2021,6 +2465,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         isForeground = false
+        // 切后台：悬浮球现出来，点球回 App；服务已停时广播没人收，不会把它拉起来。
+        setFloatVisible(true)
+        if (::webView.isInitialized) webView.removeCallbacks(hideFloatRetry)
         // 只把 Cookie 写到磁盘，保证登录态不断。
         // 注意：这里故意不调 webView.onPause()——调了会停掉 JS 计时器和媒体，通话可能断。
         CookieManager.getInstance().flush()
@@ -2032,6 +2479,8 @@ class MainActivity : AppCompatActivity() {
         // 如果系统在后台把 Activity 回收了，回来时会重建一个新 WebView、重新加载网页，
         // 通话会断一次——前台服务 + 悬浮窗就是为了让这种回收尽量不发生。
         // 分享队列收尾：卡在 SENDING 的退回待发送，下次打开能重试（冷读审查 🟡3）
+        statusDialog?.dismiss()
+        statusDialog = null
         cancelShareWatchdog()
         currentShareItem = null
         if (::shareQueue.isInitialized) shareQueue.resetSendingToPending()
@@ -2042,7 +2491,18 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    /** 刷新顶栏状态文字和按钮文字 */
+    /** 点“状态”按钮弹窗看全文：打开时读最新缓存，打开期间有更新就刷新弹窗文字。 */
+    private fun showStatusDialog() {
+        if (statusDialog?.isShowing == true) return
+        statusDialog = AlertDialog.Builder(this)
+            .setTitle("状态")
+            .setMessage(statusText)
+            .setPositiveButton("关闭", null)
+            .setOnDismissListener { statusDialog = null }
+            .show()
+    }
+
+    /** 刷新顶栏按钮文字和状态缓存 */
     private fun updateStatus() {
         if (!::btnFloat.isInitialized) return
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -2061,6 +2521,7 @@ class MainActivity : AppCompatActivity() {
         // 通知状态一段同样常驻附上，两个写入方都带，互不冲掉（自查 🟡6）
         val text = if (shareReceivedCount > 0) "$base\n${shareSummary()} / ${notifySummary()}"
             else "$base\n${notifySummary()}"
-        tvStatus.text = text
+        statusText = text
+        statusDialog?.setMessage(text)
     }
 }
