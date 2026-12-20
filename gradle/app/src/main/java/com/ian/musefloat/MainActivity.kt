@@ -1185,8 +1185,10 @@ class MainActivity : Activity() {
                 super.onReceivedError(view, request, error)
                 if (view != webView) return
                 if (request?.isForMainFrame != true) {
-                    // 图片、脚本等子资源失败只记日志，不盖住整页。
-                    Log.w("MuseFloat", "subresource error ${error?.errorCode} ${error?.description}")
+                    // 1.5.21 诊断：子资源失败记进状态，不再只写日志被吞。
+                    lastErrorDiag = "${nowTimeText()} 子资源失败 ${error?.errorCode} " +
+                        "${error?.description} ${urlSummary(request?.url?.toString())}"
+                    updateDiag()
                     return
                 }
                 val failedUrl = request.url?.toString()
@@ -1206,8 +1208,16 @@ class MainActivity : Activity() {
                 errorResponse: WebResourceResponse?
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
-                if (view != webView || request?.isForMainFrame != true) return
+                if (view != webView) return
                 val code = errorResponse?.statusCode ?: return
+                if (request?.isForMainFrame != true) {
+                    if (code >= 400) {
+                        lastErrorDiag = "${nowTimeText()} 子资源 HTTP $code " +
+                            urlSummary(request?.url?.toString())
+                        updateDiag()
+                    }
+                    return
+                }
                 if (code < 400) return
                 val failedUrl = request.url?.toString()
                 if (!isCurrentMainNavigation(failedUrl)) return
