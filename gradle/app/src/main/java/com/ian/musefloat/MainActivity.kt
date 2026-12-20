@@ -266,7 +266,7 @@ class MainActivity : Activity() {
         shareReceivedCount = shareQueue.all().size
 
         setupWebView()
-        val initialUrl = initialMuseUrl()
+        val initialUrl = MUSE_URL // 1.5.20 先回首页，恢复对话 URL 嫌疑未清前不用
         val initialMessage = if (initialUrl != MUSE_URL) "正在恢复上次对话…" else "正在连接 Muse…"
         if (savedInstanceState != null) {
             recordLoadDiag("Activity 重建，恢复 ${urlSummary(initialUrl)}")
@@ -1056,7 +1056,6 @@ class MainActivity : Activity() {
         webView.setBackgroundColor(0xFFF7F7F2.toInt())
         // 渲染进程优先级拉满且不可见时不让步（冷读补）：默认不可见降级，
         // 内存紧张时系统可回收渲染进程，通话当场断。保活用途接受后台占内存。
-        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
 
         // Cookie：登录态就靠它。默认接受 Cookie，这里再显式打开第三方 Cookie，
         // 免得登录跳转（Meta 账号体系）被拦。
@@ -1303,7 +1302,7 @@ class MainActivity : Activity() {
                     val params = view.layoutParams
                     parent?.removeView(view)
                     view.destroy()
-                    val fresh = KeepAliveWebView(this@MainActivity) // 渲染恢复也须保麦克风，不许退回普通 WebView
+                    val fresh = WebView(this@MainActivity)
                     fresh.id = R.id.webview
                     fresh.layoutParams = params
                     // 新 WebView 插到品牌加载页下面；parent 是 FrameLayout，
