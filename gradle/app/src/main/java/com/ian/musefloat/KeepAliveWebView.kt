@@ -32,6 +32,11 @@ class KeepAliveWebView @JvmOverloads constructor(
         super.onWindowVisibilityChanged(View.VISIBLE)
     }
 
+    /** 窗口焦点（切后台失焦）：恒报有焦点，防 Chromium 按非激活页停麦克风（吉米审查补）。 */
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(true)
+    }
+
     /** 自身/祖先显隐：同上恒报 VISIBLE（加载页盖住等场景也不误报隐藏）。 */
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, View.VISIBLE)

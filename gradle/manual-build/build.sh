@@ -41,10 +41,13 @@ mkdir -p "$OUT/generated" "$OUT/classes" "$OUT/dex"
 
 SRC=../app/src/main
 # 从 app/build.gradle.kts 读唯一版本号，生成 aapt2 需要的 manifest
-VERSION_CODE=$(grep -o 'versionCode = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
-VERSION_NAME=$(grep -o 'versionName = "[^"]*"' ../app/build.gradle.kts | cut -d'"' -f2)
-MIN_SDK=$(grep -o 'minSdk = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
-TARGET_SDK=$(grep -o 'targetSdk = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
+VERSION_CODE=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' ../app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
+VERSION_NAME=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]*"' ../app/build.gradle.kts | cut -d'"' -f2 | head -1)
+MIN_SDK=$(grep -oE 'minSdk[[:space:]]*=[[:space:]]*[0-9]+' ../app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
+TARGET_SDK=$(grep -oE 'targetSdk[[:space:]]*=[[:space:]]*[0-9]+' ../app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
+# 读不到就停，不许用默认值编出版本号错的包
+[ -n "$VERSION_CODE" ] && [ -n "$VERSION_NAME" ] && [ -n "$MIN_SDK" ] && [ -n "$TARGET_SDK" ] \
+  || { echo "版本号读取失败，检查 app/build.gradle.kts"; exit 1; }
 sed -e "s|<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">|<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.ian.musefloat\" android:versionCode=\"$VERSION_CODE\" android:versionName=\"$VERSION_NAME\">\\n    <uses-sdk android:minSdkVersion=\"$MIN_SDK\" android:targetSdkVersion=\"$TARGET_SDK\" />|" \
   "$SRC/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 grep -q "versionCode=\"$VERSION_CODE\"" "$OUT/AndroidManifest.xml" || { echo "manifest 生成失败"; exit 1; }
@@ -58,8 +61,11 @@ echo "== 2/7 链接资源 + 生成 R.java + APK 骨架（aapt2 link） =="
   --java "$OUT/generated" "$OUT/compiled-res.zip"
 
 echo "== 3/7 编译 Kotlin 源码 + R.java（kotlinc） =="
+# 递归收全部 .kt，模块拆子包后不漏文件（吉米审查补）
+find "$SRC/java" -name "*.kt" > "$OUT/sources.list"
+[ -s "$OUT/sources.list" ] || { echo "没找到 Kotlin 源码"; exit 1; }
 "$KOTLIN_HOME/bin/kotlinc" -cp "$ANDROID_JAR" -d "$OUT/classes" \
-  "$OUT/generated/com/ian/musefloat/R.java" "$SRC"/java/com/ian/musefloat/*.kt
+  "$OUT/generated/com/ian/musefloat/R.java" @"$OUT/sources.list"
 
 echo "== 4/7 转 dex（d8） =="
 # 先把 class 打成 jar：d8 读目录时会把 kotlinc 生成的 META-INF/*.kotlin_module

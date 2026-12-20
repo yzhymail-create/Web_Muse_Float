@@ -1285,7 +1285,7 @@ class MainActivity : Activity() {
                     val params = view.layoutParams
                     parent?.removeView(view)
                     view.destroy()
-                    val fresh = WebView(this@MainActivity)
+                    val fresh = KeepAliveWebView(this@MainActivity) // 渲染恢复也须保麦克风，不许退回普通 WebView
                     fresh.layoutParams = params
                     // 新 WebView 插到品牌加载页下面；parent 是 FrameLayout，
                     // 直接 addView 会盖住加载页，所以插到第 0 层。
