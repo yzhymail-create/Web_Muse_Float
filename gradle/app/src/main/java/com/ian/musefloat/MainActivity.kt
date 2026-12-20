@@ -266,7 +266,9 @@ class MainActivity : Activity() {
             recordLoadDiag("Activity 重建，恢复 ${urlSummary(initialUrl)}")
         }
         loadMusePage(initialUrl, initialMessage)
-        // 保活解绑（2026-12-01 用户定）：打开 Float 就自动保活，不再绑在悬浮窗按钮上
+        // 保活解绑（2026-12-01 用户定）：打开 Float 就自动保活，不再绑在悬浮窗按钮上。
+        // 有意设计（2026-12-20 用户确认，GPT 复审 P1 不改）：不查 float_enabled，
+        // 用户主动关闭只在本次会话有效，重开 App 照样自动保活，防忘开断通话。
         startKeepaliveIfNeeded()
 
         btnFloat.setOnClickListener { onFloatButtonClick() }

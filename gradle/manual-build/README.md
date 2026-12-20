@@ -1,5 +1,7 @@
 # 手动编译版（不用 Gradle）
 
+> 构建输入只有 `../app/src/main/`（唯一源码）。本目录若残留 src/res/AndroidManifest.xml 旧副本，为历史遗留、非构建输入、禁止修改，build.sh 不读它们。
+
 ## 这是什么
 
 不用 Gradle、直接调 Android SDK 命令行工具编译的脚本。成品 APK 在 `out/app-debug.apk`。
