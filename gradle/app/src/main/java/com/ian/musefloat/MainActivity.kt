@@ -1000,6 +1000,13 @@ class MainActivity : Activity() {
                         grantAudioOnly(it)
                         pendingPermissionRequest = null
                     }
+                    // 首次授权补启动保活（GPT 复审 P2）：onCreate 时没权限直接
+                    // return，授权后不补调则首次安装保活永不自动起。用户主动
+                    // 关过保活（偏好已存在且为 false）则不擅自重开。
+                    val prefs = getSharedPreferences("muse_float", MODE_PRIVATE)
+                    if (!prefs.contains("float_enabled") || prefs.getBoolean("float_enabled", false)) {
+                        startKeepaliveIfNeeded()
+                    }
                 } else {
                     // 被拒也要回复网页的权限请求：不 deny 的话网页 getUserMedia
                     // 会一直挂着等超时（冷读审查 🟡1）
