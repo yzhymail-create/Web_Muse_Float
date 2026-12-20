@@ -5,7 +5,7 @@
 不用 Gradle、直接调 Android SDK 命令行工具编译的脚本。成品 APK 在 `out/app-debug.apk`。
 
 **单一源码（2026-12-20 合并）**：源码/资源/manifest 全部在 `../app/src/main/`，
-本目录只有 build.sh，不再放副本；版本号只在 `../app/build.gradle.kts` 一处，
+本目录只有 build.sh、README 和调试 keystore，不再放源码副本；版本号只在 `../app/build.gradle.kts` 一处，
 build.sh 读它生成 manifest。改代码只改 app/src 一处。
 
 ## 为什么要它
@@ -21,20 +21,6 @@ TCP 正常，Java 进程发起的本地 TCP 必被截。所以 Gradle 在这里
 要让 Gradle 能跑，须在 Muse 设置 → Permissions → Direct network
 protocols 里把 `other_tcp` 从 Deny 改成 Ask（用户自己在设置里改，
 代理改不了）。改完之后用回 Gradle 工程（`../`）正常编译即可。
-
-## 和 Gradle 版的区别（只有这些，功能一致）
-
-| 地方 | Gradle 版 | 手动版 |
-|---|---|---|
-| Activity 父类 | AppCompatActivity | 系统 android.app.Activity |
-| 权限申请 | androidx Activity Result API | 系统 requestPermissions + onRequestPermissionsResult |
-| 返回键 | OnBackPressedCallback | onKeyDown |
-| 通知 | NotificationCompat | 系统 Notification.Builder |
-| 主题 | Theme.AppCompat.Light.NoActionBar | android:Theme.Material.Light.NoActionBar |
-| 依赖 | appcompat / core-ktx / activity-ktx | 零依赖，只用系统 API + Kotlin 标准库 |
-
-`FloatWindowManager.kt` 和 Gradle 版一字不差；`AndroidManifest.xml`
-和 `res/` 是 `../app/src/main/` 的拷贝，只改了 `themes.xml` 的父主题。
 
 ## 怎么编译
 

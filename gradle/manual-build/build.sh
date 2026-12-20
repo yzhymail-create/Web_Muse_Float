@@ -40,6 +40,9 @@ rm -rf "$OUT"
 mkdir -p "$OUT/generated" "$OUT/classes" "$OUT/dex"
 
 SRC=../app/src/main
+# 本脚本只打包 .kt 源码与 res：出现 assets 或 .java 先停，逼人补脚本，不许静默漏件（冷读补）
+[ -d "$SRC/assets" ] && { echo "发现 assets，本脚本未打包，先补 build.sh"; exit 1; }
+[ -n "$(find "$SRC/java" -name '*.java' -print -quit)" ] && { echo "发现 .java 源码，本脚本未编译，先补 build.sh"; exit 1; }
 # 从 app/build.gradle.kts 读唯一版本号，生成 aapt2 需要的 manifest
 VERSION_CODE=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' ../app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
 VERSION_NAME=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]*"' ../app/build.gradle.kts | cut -d'"' -f2 | head -1)

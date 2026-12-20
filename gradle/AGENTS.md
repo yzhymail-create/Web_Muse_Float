@@ -4,7 +4,7 @@
 
 ## 单一事实源（R4）
 - 唯一源码：`app/src/main/java/com/ian/musefloat/`（8 个 .kt）+ `app/src/main/res/` + `app/src/main/AndroidManifest.xml`。
-- `manual-build/` 只是编译脚本（build.sh），从 app/src 取源码/资源，**禁止在 manual-build 下再放源码副本**。
+- `manual-build/` 只有编译脚本 build.sh、README 和调试 keystore，从 app/src 取源码/资源，**禁止在 manual-build 下再放源码副本**。
 - 版本号只在 `app/build.gradle.kts` 一处定义（versionCode/versionName）；build.sh 读它生成 manifest，不许手写第二处。
 - 不依赖 AndroidX（手动编译路线无 Gradle 下载库）：父类用 android.app.Activity，通知用 android.app.Notification.Builder，主题用 android:Theme.Material。引入 AndroidX 依赖前必须先解决手动编译能拿到库，并经用户点头。
 

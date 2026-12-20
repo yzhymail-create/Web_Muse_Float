@@ -1,5 +1,7 @@
 package com.ian.musefloat
 
+import java.util.Locale
+
 import android.content.Intent
 import android.net.Uri
 import android.util.Patterns
@@ -22,7 +24,7 @@ object ShareLinkParser {
         if (intent?.action != Intent.ACTION_SEND) return null
         // 放宽类型判断（Gemini 审查）：部分 App 分享时 type 带 charset 参数
         // （如 "text/plain; charset=utf-8"），严格等于 "text/plain" 会误拒
-        if (intent.type?.lowercase()?.startsWith("text/") != true) return null
+        if (intent.type?.lowercase(Locale.US)?.startsWith("text/") != true) return null
 
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         extractHttpUrl(text)?.let { return it }
@@ -42,7 +44,7 @@ object ShareLinkParser {
             if (candidate.length > MAX_URL_LENGTH) continue
 
             val uri = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
-            val scheme = uri.scheme?.lowercase() ?: continue
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: continue
             if (scheme != "https") continue
             if (uri.host.isNullOrBlank()) continue
             if (uri.userInfo != null) continue

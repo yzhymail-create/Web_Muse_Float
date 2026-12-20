@@ -56,8 +56,7 @@ manual-build/out/app-debug.apk
 三位源码类都在 dex 里。工具链位置：JDK Temurin 17 在
 `~/workspace/android-build/jdk-17`，Android SDK 在 `~/workspace/android-sdk`，
 Kotlin 独立编译器 1.9.22 在 `~/workspace/android-build/kotlin-1.9.22`。
-手动版和 Gradle 版的区别见 `manual-build/README.md`（只有去 AndroidX
-那几处，功能一致）。
+单一源码（2026-12-20 合并）：源码只在 `app/src/main/`，手动编译与 Gradle 共用一份，见 `manual-build/README.md`。
 
 在内存充裕的电脑上用 Gradle 编时，可以把 `gradle.properties` 里的
 `-Xmx1g` 改成 `-Xmx2g`，编译会快不少。

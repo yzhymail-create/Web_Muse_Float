@@ -985,7 +985,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 系统权限弹窗的结果回调（原生 API，等价于 Gradle 版的 registerForActivityResult） */
+    /** 系统权限弹窗的结果回调（原生 API） */
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -1015,7 +1015,7 @@ class MainActivity : Activity() {
         updateStatus()
     }
 
-    /** 文件选择器的结果回传给网页（与 Gradle 版的 filePickerLauncher 等价）。 */
+    /** 文件选择器的结果回传给网页。 */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_FILE_CHOOSER) {
             // 用户取消时 parseResult 返回 null，必须回传 null，否则网页的 input 一直挂着等结果。
@@ -1039,6 +1039,9 @@ class MainActivity : Activity() {
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         // WebView 底色与品牌加载页一致，页面第一帧没画出来时不闪纯白。
         webView.setBackgroundColor(0xFFF7F7F2.toInt())
+        // 渲染进程优先级拉满且不可见时不让步（冷读补）：默认不可见降级，
+        // 内存紧张时系统可回收渲染进程，通话当场断。保活用途接受后台占内存。
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
 
         // Cookie：登录态就靠它。默认接受 Cookie，这里再显式打开第三方 Cookie，
         // 免得登录跳转（Meta 账号体系）被拦。
@@ -1286,10 +1289,16 @@ class MainActivity : Activity() {
                     parent?.removeView(view)
                     view.destroy()
                     val fresh = KeepAliveWebView(this@MainActivity) // 渲染恢复也须保麦克风，不许退回普通 WebView
+                    fresh.id = R.id.webview
                     fresh.layoutParams = params
                     // 新 WebView 插到品牌加载页下面；parent 是 FrameLayout，
                     // 直接 addView 会盖住加载页，所以插到第 0 层。
-                    if (parent != null) parent.addView(fresh, 0) else Unit
+                    if (parent != null) {
+                        parent.addView(fresh, 0)
+                    } else {
+                        // 挂不上就不假恢复：走错误页让用户重试（冷读补）
+                        showMainFrameError("页面恢复失败", "页面进程已退出且无法重建，请点重试。", null)
+                    }
                     webView = fresh
                     setupWebView()
 
@@ -1394,7 +1403,7 @@ class MainActivity : Activity() {
                 // 必须 https、host 在 muse.ai 及其子域名内、端口默认、且不带 userInfo，
                 // 防钓鱼域名/仿冒来源骗麦克风。导航不拦（登录跳转要放行），只拦麦克风。
                 val origin = request.origin
-                val host = origin?.host?.lowercase() ?: ""
+                val host = origin?.host?.lowercase(Locale.US) ?: ""
                 val isMuseOrigin = origin != null &&
                     origin.scheme.equals("https", true) &&
                     (host == "muse.ai" || host.endsWith(".muse.ai")) &&
@@ -1410,6 +1419,7 @@ class MainActivity : Activity() {
                     grantAudioOnly(request)
                 } else {
                     // 先存起来，等用户在系统弹窗里点了允许再放行
+                    pendingPermissionRequest?.deny() // 旧请求先拒绝，防覆盖挂死（冷读补）
                     pendingPermissionRequest = request
                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
                 }
@@ -1656,12 +1666,12 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             return null
         }
-        val host = uri.host?.lowercase() ?: return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
         if (!"https".equals(uri.scheme, true) || host != "muse.ai" ||
             (uri.port != -1 && uri.port != 443) || uri.userInfo != null
         ) return null
         val segments = uri.pathSegments ?: emptyList()
-        val firstSegment = segments.firstOrNull()?.lowercase() ?: return null
+        val firstSegment = segments.firstOrNull()?.lowercase(Locale.US) ?: return null
         // 首页、登录、设置等非对话页不覆盖上次对话；真实对话路径形态仍需真机样本确认。
         if (firstSegment in setOf(
                 "login", "logout", "auth", "settings", "account", "profile",
@@ -1870,8 +1880,8 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
                 null
             }
-            val host = uri?.host?.lowercase() ?: ""
-            val segments = uri?.pathSegments?.map { it.lowercase() } ?: emptyList()
+            val host = uri?.host?.lowercase(Locale.US) ?: ""
+            val segments = uri?.pathSegments?.map { it.lowercase(Locale.US) } ?: emptyList()
             val isAuthPage = host.startsWith("auth.") ||
                 segments.any { it == "login" || it == "logout" || it == "auth" }
             if (!isAuthPage) return current
@@ -1902,7 +1912,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             return false
         }
-        val host = uri.host?.lowercase() ?: return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
         return "https".equals(uri.scheme, true) &&
             (host == "muse.ai" || host.endsWith(".muse.ai")) &&
             (uri.port == -1 || uri.port == 443) &&
