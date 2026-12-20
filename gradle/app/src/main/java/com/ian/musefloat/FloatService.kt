@@ -13,10 +13,12 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
 
 /**
  * 前台服务：保活 + 悬浮窗宿主。
+ *
+ * 单一源码（2026-12-20 合并）：通知用系统自带的 android.app.Notification.Builder，
+ * 不用 androidx 的 NotificationCompat（minSdk 26，系统 Builder 已支持通知渠道）。
  *
  * 保活靠三件套：
  * 1. 前台服务（带常驻通知）：进程优先级提到前台级别，系统内存紧张时最后才杀它。
@@ -159,7 +161,7 @@ class FloatService : Service() {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val n = NotificationCompat.Builder(this, CHANNEL_ID)
+            val n = Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Muse Float 已恢复保活")
                 .setContentText("点按打开，恢复监控监听")
@@ -197,13 +199,12 @@ class FloatService : Service() {
             this, 1, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Muse Float 保活已停止")
             .setContentText("系统拦下了后台重启，点按打开 App 再开悬浮窗")
             .setContentIntent(pending)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
         getSystemService(NotificationManager::class.java)
             .notify(NOTIF_ID + 1, notification)
@@ -226,13 +227,14 @@ class FloatService : Service() {
             this, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        // 注：minSdk 26，通知优先级由通知渠道的 IMPORTANCE_LOW 决定，
+        // 不用再调已废弃的 setPriority。
+        return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Muse Float 运行中")
             .setContentText("语音通话保活中，点按回到 Muse")
             .setContentIntent(pending)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 }

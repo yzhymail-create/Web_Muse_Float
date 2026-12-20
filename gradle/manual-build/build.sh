@@ -12,6 +12,10 @@
 #   bash manual-build/build.sh
 # 成品：manual-build/out/app-debug.apk
 #
+# 单一源码（2026-12-20 合并）：源码/资源/manifest 全部取自 ../app/src/main，
+# manual-build 下不再放副本；版本号只在 ../app/build.gradle.kts 一处定义，
+# 本脚本读它生成带 package/version 的 manifest 副本到 out/。
+#
 # 路径说明（都是本虚拟机里的绝对路径，换机器要改这几行）：
 #   JAVA_HOME    Temurin JDK 17
 #   ANDROID_HOME Android SDK（platforms/android-34 + build-tools/34.0.0）
@@ -35,17 +39,27 @@ done
 rm -rf "$OUT"
 mkdir -p "$OUT/generated" "$OUT/classes" "$OUT/dex"
 
+SRC=../app/src/main
+# 从 app/build.gradle.kts 读唯一版本号，生成 aapt2 需要的 manifest
+VERSION_CODE=$(grep -o 'versionCode = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
+VERSION_NAME=$(grep -o 'versionName = "[^"]*"' ../app/build.gradle.kts | cut -d'"' -f2)
+MIN_SDK=$(grep -o 'minSdk = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
+TARGET_SDK=$(grep -o 'targetSdk = [0-9]*' ../app/build.gradle.kts | grep -o '[0-9]*')
+sed -e "s|<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">|<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.ian.musefloat\" android:versionCode=\"$VERSION_CODE\" android:versionName=\"$VERSION_NAME\">\\n    <uses-sdk android:minSdkVersion=\"$MIN_SDK\" android:targetSdkVersion=\"$TARGET_SDK\" />|" \
+  "$SRC/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+grep -q "versionCode=\"$VERSION_CODE\"" "$OUT/AndroidManifest.xml" || { echo "manifest 生成失败"; exit 1; }
+
 echo "== 1/7 编译资源（aapt2 compile） =="
-"$BUILD_TOOLS/aapt2" compile --dir res -o "$OUT/compiled-res.zip"
+"$BUILD_TOOLS/aapt2" compile --dir "$SRC/res" -o "$OUT/compiled-res.zip"
 
 echo "== 2/7 链接资源 + 生成 R.java + APK 骨架（aapt2 link） =="
 "$BUILD_TOOLS/aapt2" link -o "$OUT/app-unaligned.apk" \
-  --manifest AndroidManifest.xml -I "$ANDROID_JAR" \
+  --manifest "$OUT/AndroidManifest.xml" -I "$ANDROID_JAR" \
   --java "$OUT/generated" "$OUT/compiled-res.zip"
 
 echo "== 3/7 编译 Kotlin 源码 + R.java（kotlinc） =="
 "$KOTLIN_HOME/bin/kotlinc" -cp "$ANDROID_JAR" -d "$OUT/classes" \
-  "$OUT/generated/com/ian/musefloat/R.java" src/*.kt
+  "$OUT/generated/com/ian/musefloat/R.java" "$SRC"/java/com/ian/musefloat/*.kt
 
 echo "== 4/7 转 dex（d8） =="
 # 先把 class 打成 jar：d8 读目录时会把 kotlinc 生成的 META-INF/*.kotlin_module

@@ -2,8 +2,11 @@
 
 ## 这是什么
 
-和 `../app/` 里 Gradle 工程**功能完全一样**的 App，改成不用 Gradle、
-直接调 Android SDK 命令行工具编译。成品 APK 在 `out/app-debug.apk`。
+不用 Gradle、直接调 Android SDK 命令行工具编译的脚本。成品 APK 在 `out/app-debug.apk`。
+
+**单一源码（2026-12-20 合并）**：源码/资源/manifest 全部在 `../app/src/main/`，
+本目录只有 build.sh，不再放副本；版本号只在 `../app/build.gradle.kts` 一处，
+build.sh 读它生成 manifest。改代码只改 app/src 一处。
 
 ## 为什么要它
 

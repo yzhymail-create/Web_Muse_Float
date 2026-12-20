@@ -12,8 +12,8 @@ android {
         // 最低 Android 8.0：悬浮窗 TYPE_APPLICATION_OVERLAY 需要 API 26+
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "1.5.14"
+        versionCode = 21
+        versionName = "1.5.15"
     }
 
     buildTypes {
@@ -34,9 +34,5 @@ android {
     }
 }
 
-dependencies {
-    implementation("androidx.appcompat:appcompat:1.6.1")
-    implementation("androidx.core:core-ktx:1.12.0")
-    // registerForActivityResult（权限申请）需要
-    implementation("androidx.activity:activity-ktx:1.8.2")
-}
+// 无第三方依赖（2026-12-20 单一源码合并）：不用 AndroidX，
+// Gradle 与 manual-build 共用同一份源码。

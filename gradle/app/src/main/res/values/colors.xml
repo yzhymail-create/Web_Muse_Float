@@ -3,4 +3,6 @@
     <color name="purple_500">#FF6200EE</color>
     <color name="purple_700">#FF3700B3</color>
     <color name="teal_200">#FF03DAC5</color>
+    <color name="muse_float_bg">#FFF7F7F2</color>
+    <color name="muse_float_text">#FF242424</color>
 </resources>

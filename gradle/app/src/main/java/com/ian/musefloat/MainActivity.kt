@@ -2,6 +2,8 @@ package com.ian.musefloat
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,35 +16,51 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
+import android.webkit.URLUtil
+import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 主界面：全屏 WebView 打开 muse.ai。
+ *
+ * 单一源码（2026-12-20 合并）：Gradle 与 manual-build 共用本文件。
+ * 不用 AndroidX、不依赖 Gradle 下载任何库：
+ * 1. 父类用系统自带的 android.app.Activity，不用 AppCompatActivity；
+ * 2. 权限申请用系统原生的 requestPermissions + onRequestPermissionsResult，
+ *    返回键用 onKeyDown，不用 androidx 的 Activity Result API 和 OnBackPressedCallback。
  *
  * 设计要点（都是为了“切 App 通话不断”）：
  * 1. 竖屏锁定 + configChanges（见 Manifest），避免 Activity 重建导致 WebView 重载、通话掉线。
@@ -56,7 +74,7 @@ import androidx.core.content.ContextCompat
  *    onMonitorMessage（监控通知：带【监控提醒】标记的新消息弹系统通知，
  *    见 ~/workspace/muse-float-notify-research/复制失败分析_20261130.md §3.2）。
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
     companion object {
         const val MUSE_URL = "https://muse.ai"
@@ -65,11 +83,45 @@ class MainActivity : AppCompatActivity() {
         // 通话中静默渠道（冷读 🟡4）：低重要性不响铃不振动，通话中改走这个渠道
         const val MONITOR_SILENT_CHANNEL_ID = "muse_float_messages_silent"
         const val MONITOR_NOTIF_ID = 1001
+        // MVP-1（2026-12-16，GPT 审核 REVISE 后实施）：品牌加载/错误页、恢复上次对话、
+        // 主页面错误分流、渲染进程有限恢复。缓存固定 LOAD_DEFAULT，不自动切离线强缓存。
+        private const val PREFS_NAME = "muse_float"
+        private const val KEY_LAST_MUSE_URL = "last_muse_url"
+        private const val MAX_RENDER_RECOVERIES = 2
+        private const val RENDER_RECOVERY_WINDOW_MS = 10 * 60_000L
+        private const val PAGE_VISIBLE_TIMEOUT_MS = 20_000L
+        private const val REQ_MIC = 1
+        private const val REQ_NOTIFICATION = 2
+        private const val REQ_FILE_CHOOSER = 3
     }
 
     private lateinit var webView: WebView
     private lateinit var btnFloat: Button
     private lateinit var btnReload: Button
+    private lateinit var loadingOverlay: View
+    private lateinit var loadingMessage: TextView
+    private lateinit var loadingProgress: ProgressBar
+    private lateinit var btnRetry: Button
+    // 页面加载状态（MVP-1）：只记域名/路径摘要和错误类别，不记对话正文、Cookie、完整查询参数。
+    private val loadHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var lastMuseUrl: String? = null
+    private var pendingLoadUrl: String = MUSE_URL
+    private var retryTargetUrl: String = MUSE_URL
+    private var pageLoadStartedMs = 0L
+    private var pageVisible = false
+    private var mainFrameError = false
+    private var failedLoadUrl: String? = null
+    private var activeNavigationUrl: String? = null
+    private var loadingTimedOut = false
+    private var showLoadingOnNextStart = false
+    private var loadGeneration = 0
+    private var loadingTimeoutRunnable: Runnable? = null
+    private var renderRecoveryRunnable: Runnable? = null
+    private var renderRecoveryCount = 0
+    private var renderRecoveryWindowStartMs = 0L
+    private var lastLoadDiag = "页面：尚未开始"
+    private var lastErrorDiag = ""
+    private var lastRenderDiag = ""
     // 状态信息改隐藏式（2026-12-07）：顶栏只留一个“状态”小按钮，点开弹窗看全文；
     // 两处写入方（updateStatus / updateDiag）只更新这里的缓存，弹窗打开时读它，
     // 打开期间有新内容就直接刷新弹窗里的文字。
@@ -167,20 +219,15 @@ class MainActivity : AppCompatActivity() {
     // 网页申请麦克风时，如果 App 还没拿到权限，先把请求存起来，等用户点了允许再放行
     private var pendingPermissionRequest: PermissionRequest? = null
 
-    private lateinit var requestMicPermission: ActivityResultLauncher<String>
-    private lateinit var requestNotificationPermission: ActivityResultLauncher<String>
-    private lateinit var filePickerLauncher: ActivityResultLauncher<Intent>
-
-    // 返回键：网页能回退就回退网页，退到头了才退出
-    private val backCallback = object : OnBackPressedCallback(true) {
-        override fun handleOnBackPressed() {
-            if (::webView.isInitialized && webView.canGoBack()) {
-                webView.goBack()
-            } else {
-                isEnabled = false
-                onBackPressedDispatcher.onBackPressed()
-            }
+    // 返回键：网页能回退就回退网页，退到头了才走系统默认行为（退出）
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && event?.repeatCount == 0
+            && ::webView.isInitialized && webView.canGoBack()
+        ) {
+            webView.goBack()
+            return true
         }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -190,6 +237,11 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webview)
         btnFloat = findViewById(R.id.btn_float)
         btnReload = findViewById(R.id.btn_reload)
+        loadingOverlay = findViewById(R.id.loading_overlay)
+        loadingMessage = findViewById(R.id.loading_message)
+        loadingProgress = findViewById(R.id.loading_progress)
+        btnRetry = findViewById(R.id.btn_retry)
+        btnRetry.setOnClickListener { retryCurrentPage() }
         findViewById<Button>(R.id.btn_status).setOnClickListener { showStatusDialog() }
 
         // 监控提醒的通知渠道先建好（幂等，重复调无副作用）：
@@ -198,46 +250,7 @@ class MainActivity : AppCompatActivity() {
         // 周期扫描触发启动（见 notifyScanTicker）
         notifyScanHandler.postDelayed(notifyScanTicker, 15_000)
 
-        onBackPressedDispatcher.addCallback(this, backCallback)
-
-        // --- 权限申请回调 ---
-        requestMicPermission = registerForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { granted ->
-            if (granted) {
-                // 之前被挂起的网页麦克风申请，现在可以放行了
-                pendingPermissionRequest?.let {
-                    grantAudioOnly(it)
-                    pendingPermissionRequest = null
-                }
-            } else {
-                // 被拒也要回复网页的权限请求：不 deny 的话网页 getUserMedia
-                // 会一直挂着等超时（冷读审查 🟡1）
-                pendingPermissionRequest?.deny()
-                pendingPermissionRequest = null
-                Toast.makeText(this, "没有麦克风权限，语音通话用不了", Toast.LENGTH_LONG).show()
-            }
-            updateStatus()
-        }
-        requestNotificationPermission = registerForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { updateStatus() }
-        filePickerLauncher = registerForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { result ->
-            // 用户取消也会走到这里：parseResult 在取消时返回 null，必须回传 null，
-            // 否则网页的 input 一直挂着等结果。
-            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-            fileChooserCallback?.onReceiveValue(uris)
-            fileChooserCallback = null
-        }
-
-        setupWebView()
-        webView.loadUrl(MUSE_URL)
-        // 保活解绑（2026-12-01 用户定）：打开 Float 就自动保活，不再绑在悬浮窗按钮上
-        startKeepaliveIfNeeded()
-
-        // 分享队列：先迁旧版遗留链接，再把上次卡在“发送中”的退回待发送。
+        // 分享队列先初始化，再开始加载页面，避免页面回调先到时队列还没准备好。
         // 这里不直接开始填入——页面还没加载好，填入重试会白烧；
         // 等 onPageFinished 触发 processShareQueue（与旧版行为一致）。
         shareQueue = ShareQueue(this)
@@ -246,32 +259,66 @@ class MainActivity : AppCompatActivity() {
         // 诊断计数：队列里已有的条目是之前收到还没发完的，先计入“收到”
         shareReceivedCount = shareQueue.all().size
 
+        setupWebView()
+        val initialUrl = initialMuseUrl()
+        val initialMessage = if (initialUrl != MUSE_URL) "正在恢复上次对话…" else "正在连接 Muse…"
+        if (savedInstanceState != null) {
+            recordLoadDiag("Activity 重建，恢复 ${urlSummary(initialUrl)}")
+        }
+        loadMusePage(initialUrl, initialMessage)
+        // 保活解绑（2026-12-01 用户定）：打开 Float 就自动保活，不再绑在悬浮窗按钮上
+        startKeepaliveIfNeeded()
+
         btnFloat.setOnClickListener { onFloatButtonClick() }
         btnReload.setOnClickListener {
             // 手动刷新 = “再试一次”的明确信号：清掉本次会话的失败记录，
             // 让失败条目在页面重载后自动重试（修 Gemini 审查问题 2：
-            // 之前失败条目只能杀进程重启才能重试）
+            // 之前失败条目只能杀进程重启才能重试）。保留 Cookie 和默认缓存，
+            // 不清登录态；同时盖品牌加载页，避免刷新时露白板。
             triedFailedIds.clear()
-            webView.reload()
+            renderRecoveryCount = 0
+            renderRecoveryWindowStartMs = 0L
+            cancelRenderRecovery()
+            val target = currentPageUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                ?: pendingLoadUrl
+            pendingLoadUrl = target
+            retryTargetUrl = target
+            activeNavigationUrl = target
+            mainFrameError = false
+            failedLoadUrl = null
+            loadingTimedOut = false
+            pageVisible = false
+            showLoadingOnNextStart = true
+            pageLoadStartedMs = SystemClock.elapsedRealtime()
+            val generation = ++loadGeneration
+            showLoadingOverlay("正在重新载入…")
+            scheduleLoadingTimeout(generation)
+            recordLoadDiag("手动刷新 ${urlSummary(target)}")
+            val actualWebViewUrl = webView.url
+            if (actualWebViewUrl.isNullOrBlank() || actualWebViewUrl == "about:blank") {
+                webView.loadUrl(target)
+            } else {
+                webView.reload()
+            }
         }
 
         // 首次打开先要麦克风权限（语音通话必须）
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
         }
         // Android 13+ 通知权限（前台服务的通知本身不需要它，申请了也不亏）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATION)
         }
     }
 
     /** 已在运行时又从分享进来（ShareActivity 用 SINGLE_TOP 复用本实例）：接住新链接。 */
-    override fun onNewIntent(intent: Intent) {
+    override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         shareReceivedCount++
@@ -431,9 +478,13 @@ class MainActivity : AppCompatActivity() {
 
 
     /**
-     * 把分享进来的链接填进 muse.ai 的聊天输入框（与 manual-build 版同步，v1.5）。
-     * 填入时给输入框打 data-muse-target 标记，后续找发送按钮、验证都认这个元素；
-     * 同时记录发送前页面里链接出现次数的基线，验证时对比，防假报成功。
+     * 把分享进来的链接填进 muse.ai 的聊天输入框。
+     *
+     * 网页是 React 应用，输入框是受控组件：直接改 value 不生效，
+     * 必须用原生 setter 赋值再派发 input 事件，React 才会认。
+     * 输入框也可能是 contenteditable，用 execCommand 插入。
+     * 页面是异步渲染的，找不到输入框就隔 1.5 秒重试，最多 6 次；
+     * 实在填不上，链接已在剪贴板里（ShareActivity 复制的），长按粘贴即可。
      */
     private fun tryFillSharedUrl(token: Int) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
@@ -608,6 +659,7 @@ class MainActivity : AppCompatActivity() {
                 "ta-ok", "ce-ok" -> {
                     diagFill = if (status == "ta-ok") "填入成功(textarea)" else "填入成功(富文本)"
                     updateDiag()
+                    // 确认填上了才启动自动发送（等待/重试逻辑在 JS 里轮询）；
                     // currentShareItem 先不清，验证通过才出队
                     webView.postDelayed({ clickSendButton(token) }, 300)
                 }
@@ -653,14 +705,19 @@ class MainActivity : AppCompatActivity() {
     private fun updateDiag() {
         val pauseNote = if (shareQueuePaused) " / 队列暂停中" else ""
         statusText = "${shareSummary()} / $diagFill / $diagSend$pauseNote / ${notifySummary()}" +
+            "\n页面诊断：${pageDiagSummary()}" +
             (if (menuReport.isNotEmpty()) "\n长按菜单：$menuReport" else "")
         statusDialog?.setMessage(statusText)
     }
 
     /**
-     * 自动发送（与 manual-build 版同步，Gemini 审查后改稳的版本）。
-     * JS 内轮询：输入框附近智能找可用按钮 → 完整指针事件序列点击；
-     * 3 秒内找不到就模拟回车发送兜底。发送后 6 秒验证。
+     * 自动发送（Gemini 审查后改稳的版本）。
+     *
+     * 旧版失败原因：发送按钮多半没有 type=submit、固定等 800ms 时按钮可能还禁用着、
+     * 单纯 .click() 不触发指针事件。改法全在 JS 里轮询：
+     * 输入框附近智能找可用按钮（submit/aria-label/data-testid/最后一个带 SVG 的按钮）
+     * → 完整指针事件序列点击；3 秒内找不到就模拟回车发送兜底。
+     * 发送后等 4 秒查输入框是否已清空，清空了才报“已发送”，没清就提示手动点。
      */
     private fun clickSendButton(token: Int) {
         if (currentShareItem == null) return // 已不在处理任何条目（页面重建等），别乱点
@@ -809,14 +866,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 验证是否真的发出去了（与 manual-build 版同步）。
-     * 三个条件都满足才算发出：标记的那个输入框已清空，且页面里链接
-     * 出现次数比发送前基线增加了。判“没发出”时隔 3 秒再验一次。
+     * 验证是否真的发出去了（修 v1.3 假报成功的漏洞，Gemini 二审后加固）。
+     * 旧版只看“输入框空了”就报成功——没填上时输入框也是空的，假报。
+     * 新版三个条件都满足才算发出：
+     * 1）填入时标记的那个输入框已清空（查同一个元素，不查错框）；
+     * 2）页面里链接特征串/完整链接的出现次数比发送前基线增加了
+     *    （防“以前发过同一条”误判，也防链接被折叠成卡片时查不到原文）。
      */
     private fun verifySent(token: Int) {
         verifySentOnce(token, allowRetry = true)
     }
 
+    /** 验证一次；判“没发出（记录里没有）”时隔 3 秒再验一次，防网络慢/渲染慢误判。 */
     private fun verifySentOnce(token: Int, allowRetry: Boolean) {
         if (token != shareAttemptToken) return // 上一条的残留回调，放弃
         val url = currentShareItem?.url ?: return
@@ -924,6 +985,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 系统权限弹窗的结果回调（原生 API，等价于 Gradle 版的 registerForActivityResult） */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_MIC -> {
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    // 之前被挂起的网页麦克风申请，现在可以放行了
+                    pendingPermissionRequest?.let {
+                        grantAudioOnly(it)
+                        pendingPermissionRequest = null
+                    }
+                } else {
+                    // 被拒也要回复网页的权限请求：不 deny 的话网页 getUserMedia
+                    // 会一直挂着等超时（冷读审查 🟡1）
+                    pendingPermissionRequest?.deny()
+                    pendingPermissionRequest = null
+                    Toast.makeText(this, "没有麦克风权限，语音通话用不了", Toast.LENGTH_LONG).show()
+                }
+            }
+            REQ_NOTIFICATION -> {
+                // 通知权限给不给都不影响保活，只刷新状态
+            }
+        }
+        updateStatus()
+    }
+
+    /** 文件选择器的结果回传给网页（与 Gradle 版的 filePickerLauncher 等价）。 */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_FILE_CHOOSER) {
+            // 用户取消时 parseResult 返回 null，必须回传 null，否则网页的 input 一直挂着等结果。
+            val uris = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            fileChooserCallback?.onReceiveValue(uris)
+            fileChooserCallback = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         val settings: WebSettings = webView.settings
@@ -931,7 +1034,11 @@ class MainActivity : AppCompatActivity() {
         settings.domStorageEnabled = true
         // 语音自动播放，不用每次点一下才出声
         settings.mediaPlaybackRequiresUserGesture = false
+        // 固定默认缓存（GPT 审核）：不按在线/离线自动切 LOAD_CACHE_ELSE_NETWORK，
+        // 防过期 HTML 与新 JS/CSS/API 混在一起造成更难查的白板。
         settings.cacheMode = WebSettings.LOAD_DEFAULT
+        // WebView 底色与品牌加载页一致，页面第一帧没画出来时不闪纯白。
+        webView.setBackgroundColor(0xFFF7F7F2.toInt())
 
         // Cookie：登录态就靠它。默认接受 Cookie，这里再显式打开第三方 Cookie，
         // 免得登录跳转（Meta 账号体系）被拦。
@@ -944,9 +1051,48 @@ class MainActivity : AppCompatActivity() {
         // 桥对 WebView 内任何页面可见，原生侧做来源校验+截断+限流（见 NotifyBridge）。
         webView.addJavascriptInterface(NotifyBridge(), "MuseFloatNotify")
 
+        // 下载处理（2026-12-18 用户报 Float 里点下载基本不成功）：WebView 默认
+        // 不处理下载，不设 DownloadListener 点了就没下文。http/https 在 App 内
+        // 自己下载（流量算 Float 的，走 VPN 白名单；系统 DownloadManager 是系统
+        // 进程下载，可能不走白名单）；blob:/data: 让页面 JS 取回内容再存。
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            handleDownload(url, userAgent, contentDisposition, mimeType)
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (view == webView) {
+                    val clearedError = clearMainFrameErrorIfNavigated(url)
+                    pageLoadStartedMs = SystemClock.elapsedRealtime()
+                    pageVisible = false
+                    activeNavigationUrl = url
+                    if (clearedError) {
+                        // 错误后返回上一成功页或跳到新页：撤掉错误态，改显示加载页，
+                        // 等新页面可见/完成再撤遮罩并恢复分享与注入。
+                        showLoadingOnNextStart = true
+                        showLoadingOverlay("正在打开页面…")
+                        scheduleLoadingTimeout(++loadGeneration)
+                    } else if (showLoadingOnNextStart) {
+                        // 冷启动、手动刷新、错误重试、渲染恢复和登录跳转期间保持加载页。
+                        loadingOverlay.visibility = View.VISIBLE
+                    } else {
+                        // 普通站内导航取消旧的显式加载超时，避免旧超时盖住新页面。
+                        cancelLoadingTimeout()
+                        loadGeneration++
+                        loadingTimedOut = false
+                    }
+                    validatedRestoreUrl(url)?.let { pendingLoadUrl = it }
+                    var clearedSavedUrl = false
+                    if (url?.contains("logout", ignoreCase = true) == true) {
+                        clearSavedMuseUrl()
+                        clearedSavedUrl = true
+                    }
+                    recordLoadDiag(
+                        if (clearedSavedUrl) "检测到退出登录，已清除上次对话；开始加载 ${urlSummary(url)}"
+                        else "开始加载 ${urlSummary(url)}"
+                    )
+                }
                 // 主动暂停（采纳 ChatGPT fix/v1.5.1）：导航一离开 Muse 页就暂停
                 // 在途条目，不等下一次填入/发送检查点被动发现；
                 // pauseCurrentItemForPage 幂等，无在途条目直接返回
@@ -957,12 +1103,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (view != webView) return
+                clearMainFrameErrorIfNavigated(url)
+                if (mainFrameError || url.isNullOrBlank() || url == "about:blank") return
+                currentPageUrl = url
+                activeNavigationUrl = url
+                rememberMuseUrl(url)
+                hideLoadingOverlay("页面已可见 ${urlSummary(url)}")
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (view != webView) return
+                clearMainFrameErrorIfNavigated(url)
                 // 先更新当前 URL 缓存再处理队列（v1.5.1 冷读 🟡1）：processShareQueue
                 // 的页面检查读这个缓存，若在它之后才更新，回到 Muse 页时可能读到
                 // 旧的登录页 URL 而误判暂停，之后又没人再触发队列。
                 currentPageUrl = url
+                activeNavigationUrl = url
+                if (mainFrameError) {
+                    // 主页面已判失败：保留本地错误页，不把错误页当成功页处理分享/注入。
+                    recordLoadDiag("错误页加载结束 ${urlSummary(url)}，等待重试")
+                    return
+                }
+                rememberMuseUrl(url)
+                hideLoadingOverlay("页面加载完成 ${urlSummary(url)}")
                 // 页面（重新）加载完成：解除 not-sent 造成的队列暂停
                 // （输入框内容状态已随页面刷新而改变，不再怕覆盖）
                 shareQueuePaused = false
@@ -980,13 +1147,101 @@ class MainActivity : AppCompatActivity() {
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
+                if (view != webView) return
+                clearMainFrameErrorIfNavigated(url)
                 // 单页应用站内切页不走 onPageFinished，这里跟上当前 URL，
-                // 供复制桥的来源校验读缓存（见 NotifyBridge）
+                // 供复制桥的来源校验读缓存（见 NotifyBridge），并保存最后对话 URL。
                 currentPageUrl = url
+                activeNavigationUrl = url
+                if (!mainFrameError) rememberMuseUrl(url)
                 // 回到 Muse 页时恢复队列（v1.5.1 冷读 🟡1）：返回键走 bfcache 等
                 // 路径不保证触发 onPageFinished；processShareQueue 自带防重入，
                 // 重复调用无副作用。
                 if (isMusePageUrl(url)) processShareQueue()
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (view != webView) return
+                if (request?.isForMainFrame != true) {
+                    // 图片、脚本等子资源失败只记日志，不盖住整页。
+                    Log.w("MuseFloat", "subresource error ${error?.errorCode} ${error?.description}")
+                    return
+                }
+                val failedUrl = request.url?.toString()
+                if (!isCurrentMainNavigation(failedUrl)) {
+                    Log.w("MuseFloat", "late main-frame error ignored ${urlSummary(failedUrl)}")
+                    return
+                }
+                val category = networkErrorCategory(error?.errorCode)
+                val detail = "${error?.description ?: "未知网络错误"}（${error?.errorCode ?: "?"}）\n" +
+                    "请检查网络或 VPN 后重试。原页面地址已保留。"
+                showMainFrameError(category, detail, failedUrl)
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (view != webView || request?.isForMainFrame != true) return
+                val code = errorResponse?.statusCode ?: return
+                if (code < 400) return
+                val failedUrl = request.url?.toString()
+                if (!isCurrentMainNavigation(failedUrl)) return
+                val validatedFailed = validatedRestoreUrl(failedUrl)
+                when {
+                    (code == 404 || code == 410) && validatedFailed != null &&
+                        validatedFailed == lastMuseUrl -> {
+                        clearSavedMuseUrl()
+                        showMainFrameError(
+                            "上次对话已失效",
+                            "服务器返回 HTTP $code。点下面回首页，不会清登录状态。",
+                            MUSE_URL,
+                            "回首页"
+                        )
+                    }
+                    code >= 500 -> {
+                        showMainFrameError(
+                            "服务器暂时出错",
+                            "服务器返回 HTTP $code。原页面地址已保留，可稍后重试。",
+                            failedUrl
+                        )
+                    }
+                    else -> {
+                        // 401/403 可能是登录/验证页，其他 404 也可能仍返回可用 SPA 外壳；
+                        // 只记诊断，让网页自己显示，不用本地错误页挡住可操作页面。
+                        lastErrorDiag = "${nowTimeText()} HTTP $code ${urlSummary(failedUrl)}，已让网页显示"
+                        updateDiag()
+                    }
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                // 证书校验失败必须取消，绝不 proceed 硬闯。
+                handler?.cancel()
+                if (view != webView) return
+                val failedUrl = error?.url
+                if (!isCurrentMainNavigation(failedUrl)) {
+                    // 子资源证书错误只记诊断，不盖住正常主页面。
+                    lastErrorDiag = "${nowTimeText()} 子资源安全连接失败 ${urlSummary(failedUrl)}"
+                    updateDiag()
+                    return
+                }
+                showMainFrameError(
+                    "安全连接失败",
+                    "证书校验没通过，已停止加载。请检查 VPN、系统时间和网络后重试。",
+                    failedUrl
+                )
             }
 
             override fun onRenderProcessGone(
@@ -994,9 +1249,17 @@ class MainActivity : AppCompatActivity() {
                 detail: RenderProcessGoneDetail?
             ): Boolean {
                 // WebView 渲染进程崩溃/被系统回收：不处理的话系统会杀掉整个 App。
-                // 销毁旧 WebView、换一个新的重载 muse.ai；Cookie 还在，登录态不丢，
-                // 待发链接在 ShareQueue 队列里，也不受影响。
+                // 销毁旧 WebView、换一个新的恢复原对话；Cookie 还在，登录态不丢，
+                // 待发链接在 ShareQueue 队列里，也不受影响。最多自动恢复 2 次，
+                // 退避 1 秒、3 秒；仍失败停在本地错误页等用户手动重试。
                 if (view != null && view == webView) {
+                    val didCrash = detail?.didCrash() == true
+                    val priority = detail?.rendererPriorityAtExit()
+                    val target = renderRecoveryTarget()
+                    pendingLoadUrl = target
+                    retryTargetUrl = target
+                    lastRenderDiag = "${nowTimeText()} 渲染进程${if (didCrash) "崩溃" else "被系统回收"}" +
+                        "，优先级${priority ?: "?"}，页面${urlSummary(target)}"
                     // 修 Gemini 审查问题 1：重建前先重置分享队列的“正在处理”状态。
                     // 若 currentShareItem 不清，processShareQueue 会被防重入拦住，
                     // 队列永久卡死；卡在 SENDING 的条目也要退回待发送才能重试。
@@ -1007,24 +1270,54 @@ class MainActivity : AppCompatActivity() {
                     // 发送验证）仍会在主线程触发，靠令牌比对在回调入口直接放弃，
                     // 不会串台到重建后开始处理的新条目上（双审残余问题；修冷读审查 🟡4，
                     // 此前注释写了要递增但代码没做）。
-                    // （removeCallbacksAndMessages 是 Handler 的方法、View 上没有，
-                    //  曾误加一行导致编译失败，冷读审查 🔴1 已删）
                     shareAttemptToken++
                     // 崩溃重建后同一条目重试要重查防重复（v1.5.1 冷读 🟢5）
                     dupCheckedItemId = null
                     // WebView 重建后监听 JS 要等新页面 onPageFinished 重注入，
                     // 这期间诊断别显示"已装"（通知冷读 🟢5）
                     notifyListenerInstalled = false
+                    mainFrameError = false
+                    failedLoadUrl = null
+                    loadingTimedOut = false
+                    pageVisible = false
+                    showLoadingOnNextStart = true
                     val parent = view.parent as? ViewGroup
                     val params = view.layoutParams
                     parent?.removeView(view)
                     view.destroy()
                     val fresh = WebView(this@MainActivity)
                     fresh.layoutParams = params
-                    parent?.addView(fresh)
+                    // 新 WebView 插到品牌加载页下面；parent 是 FrameLayout，
+                    // 直接 addView 会盖住加载页，所以插到第 0 层。
+                    if (parent != null) parent.addView(fresh, 0) else Unit
                     webView = fresh
                     setupWebView()
-                    webView.loadUrl(MUSE_URL)
+
+                    val now = SystemClock.elapsedRealtime()
+                    if (renderRecoveryWindowStartMs == 0L ||
+                        now - renderRecoveryWindowStartMs > RENDER_RECOVERY_WINDOW_MS
+                    ) {
+                        renderRecoveryWindowStartMs = now
+                        renderRecoveryCount = 0
+                    }
+                    if (renderRecoveryCount >= MAX_RENDER_RECOVERIES) {
+                        showMainFrameError(
+                            "页面连续崩溃",
+                            "已自动恢复 $MAX_RENDER_RECOVERIES 次仍失败，已停止自动重载。\n" +
+                                "请检查网络或稍后再点重试；原对话地址已保留。",
+                            target
+                        )
+                    } else {
+                        renderRecoveryCount++
+                        val delayMs = if (renderRecoveryCount == 1) 1_000L else 3_000L
+                        showLoadingOverlay(
+                            "页面进程已退出，正在恢复上次对话…\n" +
+                                "自动恢复第 $renderRecoveryCount/$MAX_RENDER_RECOVERIES 次"
+                        )
+                        recordLoadDiag("渲染进程退出，${delayMs / 1000} 秒后恢复 ${urlSummary(target)}")
+                        scheduleRenderRecovery(delayMs, target)
+                    }
+                    updateDiag()
                 }
                 return true
             }
@@ -1034,21 +1327,52 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url ?: return false
-                // http/https 留在 WebView 里；其他 scheme（tel: 等）交给系统处理
-                return if (url.scheme == "http" || url.scheme == "https") {
-                    false
-                } else {
+                if (url.scheme != "http" && url.scheme != "https") {
+                    // tel:、mailto: 等交给系统处理
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, url))
                     } catch (_: Exception) {
                         // 没有应用能处理这个链接，忽略
                     }
-                    true
+                    return true
                 }
+                val host = url.host?.lowercase(Locale.US)?.trimEnd('.')
+                val isMuseHost = host == "muse.ai" || host?.endsWith(".muse.ai") == true
+                // 当前页是登录页时一律不外转：点「用 Google/Apple 登录」跳的是
+                // accounts.google.com / appleid.apple.com，带手势、非服务器跳转，
+                // 甩到 Edge 登录 Cookie 落在 Edge，Float 里回不来（冷读审查 P1）。
+                val currentHost = try {
+                    Uri.parse(currentPageUrl ?: view?.url).host?.lowercase(Locale.US)?.trimEnd('.')
+                } catch (_: Exception) {
+                    null
+                }
+                val onAuthPage = currentHost != null &&
+                    (currentHost.startsWith("auth.") || currentHost.startsWith("login.")) &&
+                    currentHost.endsWith(".muse.ai")
+                val isIdentityProvider = host == "accounts.google.com" || host == "appleid.apple.com"
+                // muse.ai 及其子域（登录页 auth.muse.ai 等）留在 Float 里；
+                // 服务器跳转（登录流程等）也留在里面，不打断流程。
+                // 只有用户亲手点的外部链接才转到外部浏览器打开，
+                // 不占用 Float 当前对话页（2026-12-18 用户要求）。
+                if (isMuseHost || onAuthPage || isIdentityProvider ||
+                    request.isRedirect || !request.hasGesture()
+                ) return false
+                return openExternalLink(url)
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (view == webView && ::loadingOverlay.isInitialized &&
+                    loadingOverlay.visibility == View.VISIBLE && !mainFrameError &&
+                    !loadingTimedOut && btnRetry.visibility == View.GONE
+                ) {
+                    loadingProgress.progress = newProgress.coerceIn(0, 100)
+                    loadingProgress.visibility = View.VISIBLE
+                }
+            }
+
             override fun onConsoleMessage(message: ConsoleMessage): Boolean {
                 // 长按菜单探针回传（见 injectMenuProbe）：JS 在真机上找到菜单结构后
                 // console.log 一行 "[MUSE_MENU] ..."；只收这个标记，别的不动，
@@ -1080,15 +1404,14 @@ class MainActivity : AppCompatActivity() {
                     request.deny()
                     return
                 }
-                val audioGranted = ContextCompat.checkSelfPermission(
-                    this@MainActivity, Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
+                val audioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
                 if (audioGranted) {
                     grantAudioOnly(request)
                 } else {
                     // 先存起来，等用户在系统弹窗里点了允许再放行
                     pendingPermissionRequest = request
-                    requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
                 }
             }
 
@@ -1118,7 +1441,7 @@ class MainActivity : AppCompatActivity() {
                         fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
                     )
                 }
-                filePickerLauncher.launch(Intent.createChooser(intent, "选择文件"))
+                startActivityForResult(Intent.createChooser(intent, "选择文件"), REQ_FILE_CHOOSER)
                 return true
             }
         }
@@ -1145,6 +1468,7 @@ class MainActivity : AppCompatActivity() {
         // Binder 线程用 @Volatile 时间戳比对，超限直接 return，照 copyText 写法
         @Volatile
         private var lastMonitorMs = 0L
+    @Volatile private var downloadSaveInFlight = false
         private var lastProbeMs = 0L
 
         @JavascriptInterface
@@ -1212,6 +1536,65 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
+         * blob:/data: 下载内容回传（见 handleDownload）：JS 取回文件内容后
+         * base64 送到这里存进下载文件夹。安全边界同 copyText：主 frame 令牌 +
+         * 当前页必须是 muse.ai；大小上限 32MB，超了拒绝并提示。
+         */
+        @JavascriptInterface
+        fun saveDownload(fileName: String?, mimeType: String?, base64: String?, token: String?): Boolean {
+            try {
+                if (token == null || token != copyToken) return false
+                if (!isMusePageUrl(currentPageUrl)) return false
+                if (base64.isNullOrEmpty()) return false
+                // 单飞限流：一次只存一个，防页面脚本反复调用填下载文件夹
+                synchronized(this@MainActivity) {
+                    if (downloadSaveInFlight) return false
+                    downloadSaveInFlight = true
+                }
+                if (base64.length > 45_000_000) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "文件太大，Float 内下载上限 32MB，请到 Edge 里下载", Toast.LENGTH_LONG).show()
+                    }
+                    return false
+                }
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val name = sanitizeFileName(fileName)
+                val ok = saveBytesToDownloads(name, mimeType, bytes)
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (ok) "已下载到下载文件夹：$name" else "下载保存失败：$name",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    recordLoadDiag(if (ok) "下载完成 $name" else "下载保存失败 $name")
+                }
+                return ok
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "saveDownload failed", e)
+                return false
+            } finally {
+                synchronized(this@MainActivity) { downloadSaveInFlight = false }
+            }
+        }
+
+        /** blob 下载失败回传：给用户明确提示，不静默（冷读必须改 3）。 */
+        @JavascriptInterface
+        fun downloadFailed(fileName: String?, reason: String?, token: String?) {
+            try {
+                if (token == null || token != copyToken) return
+                if (!isMusePageUrl(currentPageUrl)) return
+                val name = sanitizeFileName(fileName)
+                val why = (reason ?: "").take(80)
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "下载失败：$name（$why）", Toast.LENGTH_LONG).show()
+                    recordLoadDiag("下载失败 $name $why")
+                }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "downloadFailed failed", e)
+            }
+        }
+
+        /**
          * 扫描心跳（2026-12-01）：JS 每次扫描后把 lastScanInfo 报过来，
          * 诊断栏显示最近一次扫描时间和结果——截图即可判断 JS 是否活着。
          */
@@ -1257,6 +1640,258 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---- MVP-1：品牌加载/错误页、恢复上次对话、错误分流、有限渲染恢复 ----
+
+    private fun pagePrefs() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+
+    /**
+     * 只接受可持久化恢复的 Muse URL：https、精确主机 muse.ai、默认端口、无 userInfo。
+     * 只保存路径，丢弃 query/fragment，避免把临时参数或敏感信息长期存盘；
+     * 登录子域名和外部跳转不保存，冷启动不会被带到奇怪地址。
+     */
+    private fun validatedRestoreUrl(url: String?): String? {
+        if (url.isNullOrBlank() || url.length > 2048) return null
+        val uri = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return null
+        }
+        val host = uri.host?.lowercase() ?: return null
+        if (!"https".equals(uri.scheme, true) || host != "muse.ai" ||
+            (uri.port != -1 && uri.port != 443) || uri.userInfo != null
+        ) return null
+        val segments = uri.pathSegments ?: emptyList()
+        val firstSegment = segments.firstOrNull()?.lowercase() ?: return null
+        // 首页、登录、设置等非对话页不覆盖上次对话；真实对话路径形态仍需真机样本确认。
+        if (firstSegment in setOf(
+                "login", "logout", "auth", "settings", "account", "profile",
+                "help", "privacy", "terms"
+            )
+        ) return null
+        val path = uri.encodedPath?.takeIf { it.isNotBlank() } ?: return null
+        return "https://muse.ai$path"
+    }
+
+    private fun initialMuseUrl(): String {
+        val saved = validatedRestoreUrl(pagePrefs().getString(KEY_LAST_MUSE_URL, null))
+        lastMuseUrl = saved
+        return saved ?: MUSE_URL
+    }
+
+    private fun rememberMuseUrl(url: String?) {
+        val validated = validatedRestoreUrl(url) ?: return
+        if (validated == lastMuseUrl) return
+        lastMuseUrl = validated
+        // URL 变化不频繁，同步落盘，防刚切对话就被系统杀进程时丢失。
+        pagePrefs().edit().putString(KEY_LAST_MUSE_URL, validated).commit()
+    }
+
+    private fun clearSavedMuseUrl() {
+        lastMuseUrl = null
+        pagePrefs().edit().remove(KEY_LAST_MUSE_URL).commit()
+    }
+
+    /** 状态诊断只显示主机和第一段路径，不显示完整对话 ID、查询参数或正文。 */
+    private fun urlSummary(url: String?): String {
+        if (url.isNullOrBlank()) return "未知页面"
+        val uri = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return "未知页面"
+        }
+        val host = uri.host ?: return "未知页面"
+        val segments = uri.pathSegments ?: emptyList()
+        return if (segments.isEmpty()) "$host/" else "$host/…"
+    }
+
+    private fun nowTimeText(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+
+    private fun recordLoadDiag(event: String) {
+        lastLoadDiag = "${nowTimeText()} $event"
+        updateDiag()
+    }
+
+    private fun pageDiagSummary(): String =
+        listOf(lastLoadDiag, lastErrorDiag, lastRenderDiag)
+            .filter { it.isNotBlank() }
+            .joinToString("；")
+
+    private fun showLoadingOverlay(
+        message: String,
+        showRetry: Boolean = false,
+        retryText: String = "重试"
+    ) {
+        if (!::loadingOverlay.isInitialized) return
+        loadingTimedOut = false
+        loadingMessage.text = message
+        loadingProgress.visibility = if (showRetry) View.GONE else View.VISIBLE
+        if (!showRetry && loadingProgress.progress >= 100) loadingProgress.progress = 0
+        btnRetry.text = retryText
+        btnRetry.visibility = if (showRetry) View.VISIBLE else View.GONE
+        loadingOverlay.visibility = View.VISIBLE
+    }
+
+    private fun hideLoadingOverlay(reason: String) {
+        cancelLoadingTimeout()
+        loadingTimedOut = false
+        showLoadingOnNextStart = false
+        pageVisible = true
+        if (::loadingOverlay.isInitialized && loadingOverlay.visibility == View.VISIBLE) {
+            loadingOverlay.visibility = View.GONE
+            val elapsed = if (pageLoadStartedMs > 0L) {
+                "，耗时 ${(SystemClock.elapsedRealtime() - pageLoadStartedMs) / 1000.0} 秒"
+            } else ""
+            recordLoadDiag("$reason$elapsed")
+        }
+    }
+
+    private fun cancelLoadingTimeout() {
+        loadingTimeoutRunnable?.let { loadHandler.removeCallbacks(it) }
+        loadingTimeoutRunnable = null
+    }
+
+    private fun scheduleLoadingTimeout(generation: Int) {
+        cancelLoadingTimeout()
+        val runnable = Runnable {
+            if (generation == loadGeneration && !pageVisible && !mainFrameError &&
+                ::loadingOverlay.isInitialized && loadingOverlay.visibility == View.VISIBLE
+            ) {
+                showLoadingOverlay(
+                    "连接较慢，仍在等待…\n可以继续等，也可以检查 VPN 后重试。",
+                    showRetry = true
+                )
+                loadingTimedOut = true
+                recordLoadDiag("页面 ${PAGE_VISIBLE_TIMEOUT_MS / 1000} 秒未可见 ${urlSummary(pendingLoadUrl)}")
+            }
+        }
+        loadingTimeoutRunnable = runnable
+        loadHandler.postDelayed(runnable, PAGE_VISIBLE_TIMEOUT_MS)
+    }
+
+    private fun loadPage(url: String, message: String) {
+        pendingLoadUrl = url
+        retryTargetUrl = url
+        activeNavigationUrl = url
+        mainFrameError = false
+        failedLoadUrl = null
+        loadingTimedOut = false
+        pageVisible = false
+        showLoadingOnNextStart = true
+        pageLoadStartedMs = SystemClock.elapsedRealtime()
+        val generation = ++loadGeneration
+        showLoadingOverlay(message)
+        scheduleLoadingTimeout(generation)
+        recordLoadDiag("开始加载 ${urlSummary(url)}")
+        webView.loadUrl(url)
+    }
+
+    private fun loadMusePage(url: String, message: String) {
+        loadPage(validatedRestoreUrl(url) ?: MUSE_URL, message)
+    }
+
+    private fun cancelRenderRecovery() {
+        renderRecoveryRunnable?.let { loadHandler.removeCallbacks(it) }
+        renderRecoveryRunnable = null
+        // 递增令牌，旧的延迟恢复即使已排队也不会再执行。
+        loadGeneration++
+    }
+
+    private fun scheduleRenderRecovery(delayMs: Long, target: String) {
+        renderRecoveryRunnable?.let { loadHandler.removeCallbacks(it) }
+        val generation = ++loadGeneration
+        val runnable = Runnable {
+            if (generation == loadGeneration) {
+                loadPage(target, "正在恢复上次对话…")
+            }
+        }
+        renderRecoveryRunnable = runnable
+        loadHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun retryCurrentPage() {
+        cancelRenderRecovery()
+        renderRecoveryCount = 0
+        renderRecoveryWindowStartMs = 0L
+        triedFailedIds.clear()
+        val target = retryTargetUrl.takeIf { it.isNotBlank() } ?: pendingLoadUrl
+        val message = if (target == MUSE_URL) "正在连接 Muse…" else "正在重新连接…"
+        loadPage(target, message)
+    }
+
+    private fun showMainFrameError(
+        category: String,
+        detail: String,
+        retryUrl: String?,
+        retryText: String = "重试"
+    ) {
+        mainFrameError = true
+        pageVisible = false
+        showLoadingOnNextStart = false
+        loadingTimedOut = false
+        cancelLoadingTimeout()
+        retryTargetUrl = retryUrl?.takeIf { it.isNotBlank() } ?: pendingLoadUrl
+        failedLoadUrl = retryTargetUrl
+        lastErrorDiag = "${nowTimeText()} $category ${urlSummary(retryTargetUrl)}"
+        showLoadingOverlay("$category\n$detail", showRetry = true, retryText = retryText)
+        updateDiag()
+    }
+
+    /** 错误后已导航到不同 URL 时清掉错误态；同一失败 URL 的迟到完成回调不误清。 */
+    private fun clearMainFrameErrorIfNavigated(url: String?): Boolean {
+        // 只认真实 http/https 页面导航；WebView 内置错误页（about:blank、
+        // chrome-error: 等）的回调不能把本地错误态误清掉。
+        if (!mainFrameError || url.isNullOrBlank() || url == failedLoadUrl ||
+            !(url.startsWith("https://") || url.startsWith("http://"))
+        ) return false
+        mainFrameError = false
+        failedLoadUrl = null
+        loadingTimedOut = false
+        return true
+    }
+
+    /** 只接受当前主导航的错误回调，旧页面/旧 WebView 的迟到错误不盖新页面。 */
+    private fun isCurrentMainNavigation(url: String?): Boolean =
+        !url.isNullOrBlank() && (
+            url == activeNavigationUrl || url == pendingLoadUrl || url == currentPageUrl
+            )
+
+    /**
+     * 渲染恢复优先保留当前安全页面；登录/认证页才回上次对话或首页重新走流程，
+     * 避免在外部页崩溃后突然跳走，也避免恢复一个已失效的认证中间页。
+     */
+    private fun renderRecoveryTarget(): String {
+        val current = currentPageUrl
+        if (!current.isNullOrBlank() &&
+            (current.startsWith("https://") || current.startsWith("http://"))
+        ) {
+            val uri = try {
+                Uri.parse(current)
+            } catch (_: Exception) {
+                null
+            }
+            val host = uri?.host?.lowercase() ?: ""
+            val segments = uri?.pathSegments?.map { it.lowercase() } ?: emptyList()
+            val isAuthPage = host.startsWith("auth.") ||
+                segments.any { it == "login" || it == "logout" || it == "auth" }
+            if (!isAuthPage) return current
+        }
+        return lastMuseUrl ?: validatedRestoreUrl(pendingLoadUrl) ?: MUSE_URL
+    }
+
+    private fun networkErrorCategory(errorCode: Int?): String = when (errorCode) {
+        WebViewClient.ERROR_HOST_LOOKUP -> "找不到服务器"
+        WebViewClient.ERROR_CONNECT -> "连接不上服务器"
+        WebViewClient.ERROR_TIMEOUT -> "连接超时"
+        WebViewClient.ERROR_IO -> "网络连接中断"
+        WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> "安全连接失败"
+        WebViewClient.ERROR_REDIRECT_LOOP -> "页面跳转循环"
+        WebViewClient.ERROR_UNSUPPORTED_SCHEME -> "链接格式不支持"
+        WebViewClient.ERROR_AUTHENTICATION,
+        WebViewClient.ERROR_PROXY_AUTHENTICATION -> "网络认证失败"
+        else -> "页面加载失败"
+    }
+
     /**
      * 判断一个页面 URL 是不是 muse.ai（来源校验口径与麦克风校验一致）：
      * 必须 https、host 为 muse.ai 或其子域、端口默认、且不带 userInfo。
@@ -1272,6 +1907,230 @@ class MainActivity : AppCompatActivity() {
             (host == "muse.ai" || host.endsWith(".muse.ai")) &&
             (uri.port == -1 || uri.port == 443) &&
             uri.userInfo == null
+    }
+
+    /** 文件名清洗：去掉路径分隔符和控制字符，空名给默认名。 */
+    private fun sanitizeFileName(name: String?): String {
+        val cleaned = (name ?: "").replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "muse-download"
+        // 按 UTF-8 字节截到 200 以内（文件系统上限 255 字节），保住扩展名
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= 200) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        val ext = if (dot > 0) cleaned.substring(dot) else ""
+        var base = if (dot > 0) cleaned.substring(0, dot) else cleaned
+        while (base.isNotEmpty() && (base + ext).toByteArray(Charsets.UTF_8).size > 200) {
+            base = base.dropLast(1)
+        }
+        return if (base.isEmpty()) "muse-download$ext" else base + ext
+    }
+
+    /**
+     * 处理网页下载（2026-12-18）：http/https 在 App 内后台线程下载，带上
+     * WebView 的 Cookie 和 UA（登录态文件才下得下来），存系统下载文件夹；
+     * blob:/data: 系统下载器下不了，让页面 JS fetch 取回内容经桥保存。
+     */
+    private fun handleDownload(url: String?, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+        if (url.isNullOrBlank()) return
+        val fileName = sanitizeFileName(URLUtil.guessFileName(url, contentDisposition, mimeType))
+        if (url.startsWith("blob:") || url.startsWith("data:")) {
+            val js = """
+                (function() {
+                  fetch(${org.json.JSONObject.quote(url)}).then(function(r) { return r.blob(); }).then(function(b) {
+                    if (b.size > 33554432) { window.MuseFloatNotify.downloadFailed(${org.json.JSONObject.quote(fileName)}, '文件太大，Float 内下载上限 32MB，请到 Edge 里下载', window.__museCopyToken || ''); return; }
+                    var reader = new FileReader();
+                    reader.onloadend = function() {
+                      var s = String(reader.result || '');
+                      var i = s.indexOf(',');
+                      var b64 = i >= 0 ? s.substring(i + 1) : '';
+                      window.MuseFloatNotify.saveDownload(
+                        ${org.json.JSONObject.quote(fileName)},
+                        b.type || ${org.json.JSONObject.quote(mimeType ?: "")},
+                        b64,
+                        window.__museCopyToken || ''
+                      );
+                    };
+                    reader.readAsDataURL(b);
+                  }).catch(function(e) {
+                    window.MuseFloatNotify.downloadFailed(${org.json.JSONObject.quote(fileName)}, '页面取不到文件内容', window.__museCopyToken || '');
+                  });
+                  return 'started';
+                })()
+            """.trimIndent()
+            Toast.makeText(this, "开始下载：$fileName", Toast.LENGTH_SHORT).show()
+            recordLoadDiag("开始下载（页面内容）$fileName")
+            webView.evaluateJavascript(js, null)
+            return
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Toast.makeText(this, "这个下载链接 Float 处理不了，已转外部浏览器", Toast.LENGTH_SHORT).show()
+            openExternalLink(Uri.parse(url))
+            return
+        }
+        Toast.makeText(this, "开始下载：$fileName", Toast.LENGTH_SHORT).show()
+        recordLoadDiag("开始下载 $fileName ${urlSummary(url)}")
+        Thread {
+            var ok = false
+            var failReason = ""
+            var finalName = fileName
+            try {
+                var current: String = url
+                var conn: java.net.HttpURLConnection? = null
+                // 手动跟跳转（最多 5 次）。Cookie 每跳按当前地址重新取，只带该域
+                // 自己的，防登录 Cookie 随跳转泄漏给第三方存储域（冷读必须改 1）；
+                // https 跳 http 降级时不带 Cookie。
+                var prevWasHttps = url.startsWith("https://")
+                for (hop in 0..5) {
+                    val isHttps = current.startsWith("https://")
+                    val hopCookie = if (prevWasHttps && !isHttps) null
+                        else CookieManager.getInstance().getCookie(current)
+                    conn = (java.net.URL(current).openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 15_000
+                        readTimeout = 60_000
+                        instanceFollowRedirects = false
+                        if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                        if (!hopCookie.isNullOrBlank()) setRequestProperty("Cookie", hopCookie)
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (location.isNullOrBlank()) { failReason = "跳转无地址"; conn = null; break }
+                        prevWasHttps = isHttps
+                        current = java.net.URL(java.net.URL(current), location).toString()
+                        conn = null
+                        continue
+                    }
+                    if (code != 200) {
+                        failReason = "服务器返回 $code"
+                        conn.disconnect()
+                        conn = null
+                    } else {
+                        // 文件名用最终地址和响应头再猜一次（冷读应该改 5）
+                        finalName = sanitizeFileName(
+                            URLUtil.guessFileName(current, conn.getHeaderField("Content-Disposition"), mimeType)
+                        )
+                    }
+                    break
+                }
+                val finalConn = conn
+                if (finalConn != null) {
+                    // 流式拷贝，不全读内存（冷读必须改 2）
+                    try {
+                        ok = finalConn.inputStream.use { input ->
+                            saveStreamToDownloads(finalName, mimeType, input)
+                        }
+                    } finally {
+                        finalConn.disconnect()
+                    }
+                    if (!ok) failReason = "保存到下载文件夹失败"
+                } else if (failReason.isEmpty()) {
+                    failReason = "跳转次数太多"
+                }
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "download failed", e)
+                failReason = e.message ?: "网络错误"
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (ok) "已下载到下载文件夹：$finalName" else "下载失败：$finalName（$failReason）",
+                    Toast.LENGTH_LONG
+                ).show()
+                recordLoadDiag(if (ok) "下载完成 $finalName" else "下载失败 $finalName $failReason")
+            }
+        }.start()
+    }
+
+    /**
+     * 把文件流存进系统下载文件夹。Android 10+ 走 MediaStore（不用存储权限），
+     * 重名由系统自动改名不覆盖；更低版本存 App 自己的外部下载目录，
+     * 重名加时间后缀。写入失败清理占位条目，不留残留、不假成功。
+     */
+    private fun saveStreamToDownloads(
+        fileName: String,
+        mimeType: String?,
+        input: java.io.InputStream
+    ): Boolean {
+        val name = sanitizeFileName(fileName)
+        val safeMimeType = if (!mimeType.isNullOrBlank() && mimeType.length < 128 &&
+            mimeType.matches(Regex("^[a-z0-9-]+/[a-z0-9-+.]+$", RegexOption.IGNORE_CASE))
+        ) mimeType else null
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                if (safeMimeType != null) put(MediaStore.Downloads.MIME_TYPE, safeMimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = try {
+                contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "downloads insert failed", e)
+                null
+            } ?: return false
+            return try {
+                val out = contentResolver.openOutputStream(uri)
+                    ?: throw java.io.IOException("openOutputStream null")
+                out.use { input.copyTo(it) }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                if (contentResolver.update(uri, values, null, null) == 0) {
+                    throw java.io.IOException("update pending failed")
+                }
+                true
+            } catch (e: Exception) {
+                Log.w("MuseFloat", "saveStreamToDownloads failed", e)
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                false
+            }
+        }
+        return try {
+            val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return false
+            var target = java.io.File(dir, name)
+            if (target.exists()) {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val dot = name.lastIndexOf('.')
+                target = if (dot > 0) {
+                    java.io.File(dir, name.substring(0, dot) + "_" + stamp + name.substring(dot))
+                } else {
+                    java.io.File(dir, name + "_" + stamp)
+                }
+            }
+            target.outputStream().use { input.copyTo(it) }
+            true
+        } catch (e: Exception) {
+            Log.w("MuseFloat", "saveStreamToDownloads failed", e)
+            false
+        }
+    }
+
+    private fun saveBytesToDownloads(fileName: String, mimeType: String?, bytes: ByteArray): Boolean =
+        saveStreamToDownloads(fileName, mimeType, java.io.ByteArrayInputStream(bytes))
+
+    /**
+     * 外部链接转到外部浏览器打开，不占用 Float 当前对话页（2026-12-18 用户要求）。
+     * 先试 Edge（用户 ExpressVPN 白名单里有 Edge，外部站能走 VPN），
+     * Edge 不在或打不开再交给系统默认浏览器；都没有能打开的应用时
+     * 返回 false 让 WebView 自己打开，链接不至于点死。
+     */
+    private fun openExternalLink(url: Uri): Boolean {
+        val edgeIntent = Intent(Intent.ACTION_VIEW, url).setPackage("com.microsoft.emmx")
+        try {
+            startActivity(edgeIntent)
+            recordLoadDiag("外部链接已转到 Edge 打开 ${urlSummary(url.toString())}")
+            return true
+        } catch (_: Exception) {
+            // Edge 没装或被禁用，走系统默认浏览器
+        }
+        return try {
+            startActivity(Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE))
+            recordLoadDiag("外部链接已转到外部浏览器打开 ${urlSummary(url.toString())}")
+            true
+        } catch (_: Exception) {
+            Toast.makeText(this, "没有能打开这个链接的浏览器，将在当前页打开", Toast.LENGTH_SHORT).show()
+            recordLoadDiag("外部链接无浏览器可打开，留在当前页 ${urlSummary(url.toString())}")
+            false
+        }
     }
 
     /**
@@ -2321,6 +3180,7 @@ class MainActivity : AppCompatActivity() {
         return "通知:$installed $chText 弹${notifyCount}次$merge 最近$lastNotifyTimeText$fail$scan"
     }
 
+
     /**
      * 只放行音频，不放行视频。
      * 本 App 不申请摄像头权限；语音通话也只需要麦克风。
@@ -2350,10 +3210,10 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                 !Settings.canDrawOverlays(this)
             ) return
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
             ) return
-            ContextCompat.startForegroundService(this, Intent(this, FloatService::class.java))
+            startForegroundService(Intent(this, FloatService::class.java))
             setFloatEnabledPref(true)
         } catch (e: Exception) {
             Log.w("MuseFloat", "auto keepalive failed", e)
@@ -2398,15 +3258,15 @@ class MainActivity : AppCompatActivity() {
         // 3. 麦克风权限：服务要用 microphone 类型前台服务，API 34 没授麦克风
         //    调 startForeground 会抛 SecurityException，还可能撞 startForegroundService
         //    的 5 秒契约被判 ANR（冷读审查 🟡2）。没授先走权限申请，授了再点一次。
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             Toast.makeText(this, "先给麦克风权限，才能开悬浮窗保活", Toast.LENGTH_LONG).show()
-            requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
         // 4. 启动前台服务 + 悬浮窗
-        ContextCompat.startForegroundService(this, Intent(this, FloatService::class.java))
+        startForegroundService(Intent(this, FloatService::class.java))
         setFloatEnabledPref(true)
         updateStatus()
     }
@@ -2418,7 +3278,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun floatEnabledPref(): Boolean =
-        getSharedPreferences("muse_float", MODE_PRIVATE)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean("float_enabled", false)
 
     /**
@@ -2481,6 +3341,7 @@ class MainActivity : AppCompatActivity() {
         // 分享队列收尾：卡在 SENDING 的退回待发送，下次打开能重试（冷读审查 🟡3）
         statusDialog?.dismiss()
         statusDialog = null
+        loadHandler.removeCallbacksAndMessages(null)
         cancelShareWatchdog()
         currentShareItem = null
         if (::shareQueue.isInitialized) shareQueue.resetSendingToPending()
@@ -2505,7 +3366,7 @@ class MainActivity : AppCompatActivity() {
     /** 刷新顶栏按钮文字和状态缓存 */
     private fun updateStatus() {
         if (!::btnFloat.isInitialized) return
-        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+        val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val overlayOk =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
@@ -2519,8 +3380,11 @@ class MainActivity : AppCompatActivity() {
         }
         // 分享计数常驻：有过分享就把计数附在状态后面，刷新状态时不被冲掉；
         // 通知状态一段同样常驻附上，两个写入方都带，互不冲掉（自查 🟡6）
-        val text = if (shareReceivedCount > 0) "$base\n${shareSummary()} / ${notifySummary()}"
-            else "$base\n${notifySummary()}"
+        val text = if (shareReceivedCount > 0) {
+            "$base\n${shareSummary()} / ${notifySummary()}\n页面诊断：${pageDiagSummary()}"
+        } else {
+            "$base\n${notifySummary()}\n页面诊断：${pageDiagSummary()}"
+        }
         statusText = text
         statusDialog?.setMessage(text)
     }
