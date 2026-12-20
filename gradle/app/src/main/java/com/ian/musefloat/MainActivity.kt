@@ -1361,11 +1361,11 @@ class MainActivity : Activity() {
             ): Boolean {
                 val url = request?.url ?: return false
                 if (url.scheme != "http" && url.scheme != "https") {
-                    // tel:、mailto: 等交给系统处理
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, url))
-                    } catch (_: Exception) {
-                        // 没有应用能处理这个链接，忽略
+                    // 只放行常用 scheme 交系统，intent:// 等不拉起其他 App（自查 2026-12-20）
+                    if (url.scheme in setOf("tel", "mailto", "sms", "geo")) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, url))
+                        } catch (_: Exception) { }
                     }
                     return true
                 }
@@ -1996,8 +1996,13 @@ class MainActivity : Activity() {
             return
         }
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            Toast.makeText(this, "这个下载链接 Float 处理不了，已转外部浏览器", Toast.LENGTH_SHORT).show()
-            openExternalLink(Uri.parse(url))
+            val opened = openExternalLink(Uri.parse(url))
+            Toast.makeText(
+                this,
+                if (opened) "这个下载链接 Float 处理不了，已转外部浏览器"
+                else "这个下载链接 Float 处理不了，外部浏览器也打不开",
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
         Toast.makeText(this, "开始下载：$fileName", Toast.LENGTH_SHORT).show()
