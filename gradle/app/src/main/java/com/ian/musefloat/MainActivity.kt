@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -122,6 +124,10 @@ class MainActivity : Activity() {
     private var lastLoadDiag = "页面：尚未开始"
     private var lastErrorDiag = ""
     private var lastRenderDiag = ""
+    // 通话判定（1.5.18）：网页放行麦克风置候选，录音回调确认才开恒报
+    private var micCandidateUntilMs = 0L
+    private var callDiag = "通话恒报：关"
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     // 状态信息改隐藏式（2026-12-07）：顶栏只留一个“状态”小按钮，点开弹窗看全文；
     // 两处写入方（updateStatus / updateDiag）只更新这里的缓存，弹窗打开时读它，
     // 打开期间有新内容就直接刷新弹窗里的文字。
@@ -1732,7 +1738,7 @@ class MainActivity : Activity() {
     }
 
     private fun pageDiagSummary(): String =
-        listOf(lastLoadDiag, lastErrorDiag, lastRenderDiag)
+        listOf(lastLoadDiag, lastErrorDiag, lastRenderDiag, callDiag)
             .filter { it.isNotBlank() }
             .joinToString("；")
 
@@ -3331,10 +3337,6 @@ class MainActivity : Activity() {
         // 就拖不动选区；人在 App 里时球没用，切后台时再现（见 onPause）。
         setFloatVisible(false)
         webView.postDelayed(hideFloatRetry, 1000)
-        // 回前台重同步可见性+焦点（1.5.17）：保活期间恒报 VISIBLE 吞了边沿，
-        // 不重同步输入框没光标删不了字。只补边沿和焦点，不动页面内容。
-        (webView as? KeepAliveWebView)?.resyncVisibility()
-        webView.requestFocus()
         // 回到前台：撤掉监控提醒通知、合并计数清零（§5.2）
         try {
             getSystemService(NotificationManager::class.java).cancel(MONITOR_NOTIF_ID)
