@@ -3331,6 +3331,10 @@ class MainActivity : Activity() {
         // 就拖不动选区；人在 App 里时球没用，切后台时再现（见 onPause）。
         setFloatVisible(false)
         webView.postDelayed(hideFloatRetry, 1000)
+        // 回前台重同步可见性+焦点（1.5.17）：保活期间恒报 VISIBLE 吞了边沿，
+        // 不重同步输入框没光标删不了字。只补边沿和焦点，不动页面内容。
+        (webView as? KeepAliveWebView)?.resyncVisibility()
+        webView.requestFocus()
         // 回到前台：撤掉监控提醒通知、合并计数清零（§5.2）
         try {
             getSystemService(NotificationManager::class.java).cancel(MONITOR_NOTIF_ID)

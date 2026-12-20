@@ -28,8 +28,23 @@ class KeepAliveWebView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : WebView(context, attrs, defStyleAttr) {
 
-    /** 窗口显隐（切后台/锁屏时系统发 GONE）：恒报 VISIBLE。 */
+    /**
+     * 窗口显隐：只在悬浮保活运行中才吞 GONE 恒报 VISIBLE（保麦克风）；
+     * 保活没开时原样透传，输入法/光标路径与普通 WebView 完全一致。
+     * 1.5.16 无条件恒报吞没了 GONE→VISIBLE 边沿，真机输入框没光标、
+     * 删不了字（2026-12-20 用户真机），故改条件恒报。
+     */
     override fun onWindowVisibilityChanged(visibility: Int) {
+        if (FloatService.isRunning) {
+            super.onWindowVisibilityChanged(View.VISIBLE)
+        } else {
+            super.onWindowVisibilityChanged(visibility)
+        }
+    }
+
+    /** 回前台重同步：补真实可见性边沿，让 Chromium/输入法重新激活光标。 */
+    fun resyncVisibility() {
+        super.onWindowVisibilityChanged(View.GONE)
         super.onWindowVisibilityChanged(View.VISIBLE)
     }
 }
